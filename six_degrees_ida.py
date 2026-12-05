@@ -31,40 +31,123 @@ from typing import Any, Dict, List, Set, Tuple
 DOMAIN_PATTERNS: Dict[str, List[str]] = {
     "File / Storage I/O": [
         "fopen", "fread", "fwrite", "fclose", "open", "read", "write",
-        "createfile", "readfile", "writefile", "save", "load", "config", ".json", ".dat",
+        "createfile", "readfile", "writefile", "save", "load", "config",
+        "file", "path", "stream", "serialize", "deserialize", "json", "dat",
     ],
     "Networking / Protocol": [
         "socket", "connect", "send", "recv", "wsastartup", "http", "https",
-        "packet", "tcp", "udp", "url", "ssl", "tls", "curl", "net",
+        "packet", "tcp", "udp", "url", "ssl", "tls", "curl", "net", "network",
+        "rpc", "photon", "websocket", "client", "server",
     ],
     "UI / Logging / Text": [
         "printf", "puts", "sprintf", "snprintf", "log", "print", "format",
         "ui", "hud", "text", "label", "render", "draw", "window", "error", "warn",
+        "canvas", "button", "dialog", "android_log_print",
     ],
     "Memory / Allocation": [
         "malloc", "calloc", "realloc", "free", "new", "delete", "memcpy",
-        "memset", "memmove", "virtualalloc", "heapalloc",
+        "memset", "memmove", "virtualalloc", "heapalloc", "alloc", "gc",
     ],
     "Math / Physics / Transform": [
-        "sin", "cos", "tan", "sqrt", "atan", "vec", "matrix", "transform",
-        "position", "velocity", "raycast", "physics", "delta", "gravity", "clamp",
+        "sin", "cos", "tan", "sqrt", "atan", "vec", "vector", "vector2", "vector3",
+        "quaternion", "matrix", "transform", "position", "rotation", "velocity",
+        "raycast", "physics", "delta", "gravity", "clamp", "lerp", "collider", "rigidbody",
     ],
     "Gameplay / Entity State": [
         "health", "hp", "damage", "heal", "player", "enemy", "inventory",
-        "item", "gold", "coin", "score", "level", "spawn", "death", "alive",
+        "item", "gold", "coin", "score", "level", "spawn", "respawn", "death",
+        "alive", "attack", "weapon", "skill", "titan", "character",
+    ],
+    "Engine / Runtime / Bridge": [
+        "unity", "unitymain", "unitymain2", "il2cpp", "monobehaviour", "gameobject",
+        "component", "assetbundle", "animator", "shader", "jni", "jnienv",
+        "findclass", "getmethodid", "jobject", "jclass", "android",
     ],
 }
 
-OFFSET_REGEX = re.compile(r"\+\s*(0x[0-9a-fA-F]+|\d+)\b")
+# x86/x64: [rax+0x18] or [rdi+16] (skip stack/frame pointers rsp/esp/rbp/ebp)
+X86_OFFSET_REGEX = re.compile(
+    r"\[(?!(?:[re]?[sb]p|rip)\b)[a-z0-9_]+\s*\+\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+h|\d+)\b",
+    re.IGNORECASE,
+)
+# ARM/ARM64: [X0, #0x18] or [R0, #24] (skip stack pointer SP)
+ARM_OFFSET_REGEX = re.compile(
+    r"\[(?!(?:sp|wsp|x29|fp)\b)[a-z0-9_]+\s*,\s*#(0x[0-9a-fA-F]+|\d+)\b",
+    re.IGNORECASE,
+)
+
+CRT_PREFIXES = (
+    "__scrt_", "_seh_", "_initterm", "_guard_", "__security_",
+    "__cxa_", "_unwind_", "__stack_chk", "__aeabi_", "unknown_libname",
+)
+CRT_EXACT = {
+    "_c_exit", "_cexit", "_exit", "exit", "atexit", "_onexit",
+    "_register_thread_local_exe_atexit_callback", "start",
+}
+
+
+def is_crt_boilerplate(name: str) -> bool:
+    """Return True for compiler/CRT startup and runtime helper functions."""
+    if not name:
+        return False
+    low = name.lower().lstrip("?@")
+    if low in CRT_EXACT:
+        return True
+    return any(low.startswith(p) for p in CRT_PREFIXES)
+
+
+def tokenize_landmark(text: str) -> Set[str]:
+    """
+    Split symbols, API names, and strings into lowercase word tokens on
+    underscores, punctuation, and camelCase boundaries so short keywords
+    like 'ui', 'text', or 'read' don't false-match 'acquire'/'Context'/'thread'.
+    """
+    if not text:
+        return set()
+    # Insert spaces at camelCase / PascalCase transitions (e.g. RtlCaptureContext -> Rtl Capture Context)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", spaced.lower())
+    tokens = set(raw_tokens)
+    # Preserve underscored compound APIs like android_log_print
+    for m in re.findall(r"[a-z0-9]+(?:_[a-z0-9]+)+", text.lower()):
+        tokens.add(m)
+    return tokens
+
+
+def parse_offset_value(raw: str) -> int | None:
+    """Parse an IDA hex/decimal immediate (e.g. '0x18', '18h', '24') into an int."""
+    s = raw.strip().lower()
+    try:
+        if s.startswith("0x"):
+            return int(s, 16)
+        if s.endswith("h"):
+            return int(s[:-1], 16)
+        return int(s, 10)
+    except ValueError:
+        return None
+
+
+def extract_offsets_from_disasm(disasm: str) -> Set[str]:
+    """Extract normalized hex struct-like field offsets from x86/x64 or ARM/ARM64 disasm."""
+    found: Set[str] = set()
+    for rx in (X86_OFFSET_REGEX, ARM_OFFSET_REGEX):
+        for m in rx.finditer(disasm):
+            val = parse_offset_value(m.group(1))
+            if val is not None and 0x4 <= val <= 0x4000:
+                found.add(f"0x{val:X}")
+    return found
 
 
 def score_landmark_text(text: str) -> Dict[str, float]:
     """Return raw domain matches for a single landmark string or symbol name."""
-    low = text.lower()
+    tokens = tokenize_landmark(text)
+    if not tokens:
+        return {}
     hits: Dict[str, float] = {}
     for domain, keywords in DOMAIN_PATTERNS.items():
         for kw in keywords:
-            if kw in low:
+            if kw in tokens:
                 hits[domain] = hits.get(domain, 0.0) + 1.0
                 break
     return hits
@@ -178,7 +261,36 @@ def _ida_is_import(ea: int) -> bool:
     seg = ida_segment.getseg(ea)
     if not seg:
         return False
-    return seg.type == ida_segment.SEG_XTRN
+    if seg.type == ida_segment.SEG_XTRN:
+        return True
+    seg_name = (ida_segment.get_segm_name(seg) or "").lower()
+    if seg_name in (".plt", ".plt.got", ".plt.sec", ".idata", "__stubs"):
+        return True
+    return False
+
+
+def _ida_clean_import_name(raw_name: str) -> str:
+    """Normalize IDA import/thunk prefixes like __imp_, cs:, j_, or leading '.'."""
+    name = raw_name.strip()
+    for prefix in ("__imp_", "cs:", "j_", "."):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name
+
+
+def _ida_is_thunk_to_import(func) -> str | None:
+    """If func is a thunk (e.g. ELF .plt or PE jump stub) pointing to an import, return its name."""
+    if not func:
+        return None
+    if _ida_is_import(func.start_ea):
+        return _ida_clean_import_name(ida_name.get_ea_name(func.start_ea) or "")
+    if func.flags & ida_funcs.FUNC_THUNK:
+        target = ida_funcs.calc_thunk_func_target(func)
+        if isinstance(target, tuple):
+            target = target[0]
+        if target and target != ida_idaapi.BADADDR and _ida_is_import(target):
+            return _ida_clean_import_name(ida_name.get_ea_name(target) or "")
+    return None
 
 
 def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) -> Dict[str, Any]:
@@ -199,30 +311,32 @@ def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) 
                 if caller_fn and caller_fn.start_ea != func.start_ea:
                     callers.add(caller_fn.start_ea)
 
-        # Walk items inside function for callees, strings, and displacement offsets
+        # Walk items inside function for callees, strings, imports, and displacement offsets
         for head in idautils.FuncItems(func.start_ea):
             disasm = idc.GetDisasm(head) or ""
-            for m in OFFSET_REGEX.finditer(disasm):
-                val = m.group(1)
-                if val.startswith("0x") or int(val) >= 4:
-                    offsets.add(val)
+            offsets.update(extract_offsets_from_disasm(disasm))
 
             for xref in idautils.XrefsFrom(head, 0):
                 target = xref.to
                 if xref.iscode:
                     callee_fn = ida_funcs.get_func(target)
                     if callee_fn and callee_fn.start_ea != func.start_ea:
-                        if _ida_is_import(callee_fn.start_ea):
-                            imp_name = ida_name.get_ea_name(callee_fn.start_ea)
-                            if imp_name:
-                                imports.append(imp_name)
+                        imp_name = _ida_is_thunk_to_import(callee_fn)
+                        if imp_name:
+                            imports.append(imp_name)
                         else:
                             callees.add(callee_fn.start_ea)
                     elif _ida_is_import(target):
-                        imp_name = ida_name.get_ea_name(target)
+                        imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
                         if imp_name:
                             imports.append(imp_name)
                 else:
+                    # Indirect IAT calls (e.g. PE x64 `call cs:UnityMain2`) appear as data xrefs to SEG_XTRN
+                    if _ida_is_import(target):
+                        imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
+                        if imp_name:
+                            imports.append(imp_name)
+                        continue
                     # Check for ASCII/UTF-8 string literal
                     raw_str = idc.get_strlit_contents(target, -1, ida_nalt.STRTYPE_C)
                     if raw_str:
@@ -255,7 +369,13 @@ def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) 
     }
 
 
-def extract_khop_from_ida(root_ea: int, max_hops: int = 2, max_nodes: int = 35) -> Dict[str, Any]:
+def extract_khop_from_ida(
+    root_ea: int,
+    max_hops: int = 2,
+    max_nodes: int = 35,
+    max_hub_callers: int = 60,
+    skip_crt: bool = True,
+) -> Dict[str, Any]:
     """BFS up to max_hops around root_ea inside IDA Pro."""
     func = ida_funcs.get_func(root_ea)
     if not func:
@@ -272,24 +392,36 @@ def extract_khop_from_ida(root_ea: int, max_hops: int = 2, max_nodes: int = 35) 
         if cur_ea in visited:
             continue
 
+        cur_name = ida_name.get_ea_name(cur_ea) or f"sub_{cur_ea:X}"
+        if hop > 0 and skip_crt and is_crt_boilerplate(cur_name):
+            continue
+
         facts = _ida_extract_function_facts(cur_ea, include_pseudocode=(hop == 0))
         facts["hop"] = hop
         visited[cur_ea] = facts
 
         if hop < max_hops:
             for c_ea in facts["callees"]:
+                c_name = ida_name.get_ea_name(c_ea) or f"sub_{c_ea:X}"
+                if skip_crt and is_crt_boilerplate(c_name):
+                    continue
                 if (cur_ea, c_ea, "calls") not in seen_edges:
                     seen_edges.add((cur_ea, c_ea, "calls"))
                     edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{c_ea:X}", "type": "calls"})
                 if c_ea not in visited:
                     queue.append((c_ea, hop + 1))
 
-            for p_ea in facts["callers"]:
-                if (p_ea, cur_ea, "calls") not in seen_edges:
-                    seen_edges.add((p_ea, cur_ea, "calls"))
-                    edges.append({"from": f"0x{p_ea:X}", "to": f"0x{cur_ea:X}", "type": "calls"})
-                if p_ea not in visited:
-                    queue.append((p_ea, hop + 1))
+            # Avoid letting high-fan-in utility hubs (e.g. allocators/loggers) flood the graph
+            if hop == 0 or len(facts["callers"]) <= max_hub_callers:
+                for p_ea in facts["callers"]:
+                    p_name = ida_name.get_ea_name(p_ea) or f"sub_{p_ea:X}"
+                    if skip_crt and is_crt_boilerplate(p_name):
+                        continue
+                    if (p_ea, cur_ea, "calls") not in seen_edges:
+                        seen_edges.add((p_ea, cur_ea, "calls"))
+                        edges.append({"from": f"0x{p_ea:X}", "to": f"0x{cur_ea:X}", "type": "calls"})
+                    if p_ea not in visited:
+                        queue.append((p_ea, hop + 1))
 
     # Keep only edges where both endpoints were visited
     valid_ids = {f"0x{ea:X}" for ea in visited}
