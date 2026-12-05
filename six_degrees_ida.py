@@ -1,0 +1,450 @@
+"""
+Six Degrees IDA — k-Hop Landmark & Probabilistic Context Extractor for IDA Pro
+=============================================================================
+Walks k degrees of separation (callers, callees, strings, imports, and struct
+offsets) around the function at the current cursor, computes hop-decayed
+probabilistic role scores, and exports a compact, token-efficient JSON bundle
+for visual inspection or targeted AI analysis.
+
+Usage inside IDA Pro:
+  - Quick run:  File -> Script file... -> select six_degrees_ida.py
+  - As plugin:  Copy six_degrees_ida.py into <IDA_DIR>/plugins/
+                Press Ctrl+Shift+6 (or Edit -> Plugins -> Six Degrees Context)
+
+Can also be imported/tested outside IDA using the built-in mock graph CLI:
+  python six_degrees_ida.py --demo
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sys
+from collections import defaultdict, deque
+from typing import Any, Dict, List, Set, Tuple
+
+# ---------------------------------------------------------------------------
+# Landmark Domain Heuristics (Hop-Decayed Probabilistic Scoring)
+# ---------------------------------------------------------------------------
+DOMAIN_PATTERNS: Dict[str, List[str]] = {
+    "File / Storage I/O": [
+        "fopen", "fread", "fwrite", "fclose", "open", "read", "write",
+        "createfile", "readfile", "writefile", "save", "load", "config", ".json", ".dat",
+    ],
+    "Networking / Protocol": [
+        "socket", "connect", "send", "recv", "wsastartup", "http", "https",
+        "packet", "tcp", "udp", "url", "ssl", "tls", "curl", "net",
+    ],
+    "UI / Logging / Text": [
+        "printf", "puts", "sprintf", "snprintf", "log", "print", "format",
+        "ui", "hud", "text", "label", "render", "draw", "window", "error", "warn",
+    ],
+    "Memory / Allocation": [
+        "malloc", "calloc", "realloc", "free", "new", "delete", "memcpy",
+        "memset", "memmove", "virtualalloc", "heapalloc",
+    ],
+    "Math / Physics / Transform": [
+        "sin", "cos", "tan", "sqrt", "atan", "vec", "matrix", "transform",
+        "position", "velocity", "raycast", "physics", "delta", "gravity", "clamp",
+    ],
+    "Gameplay / Entity State": [
+        "health", "hp", "damage", "heal", "player", "enemy", "inventory",
+        "item", "gold", "coin", "score", "level", "spawn", "death", "alive",
+    ],
+}
+
+OFFSET_REGEX = re.compile(r"\+\s*(0x[0-9a-fA-F]+|\d+)\b")
+
+
+def score_landmark_text(text: str) -> Dict[str, float]:
+    """Return raw domain matches for a single landmark string or symbol name."""
+    low = text.lower()
+    hits: Dict[str, float] = {}
+    for domain, keywords in DOMAIN_PATTERNS.items():
+        for kw in keywords:
+            if kw in low:
+                hits[domain] = hits.get(domain, 0.0) + 1.0
+                break
+    return hits
+
+
+def compute_probabilistic_roles(
+    nodes: Dict[str, Dict[str, Any]],
+    hop_decay: float = 0.5,
+) -> List[Dict[str, Any]]:
+    """
+    Propagate landmark evidence across the k-hop neighborhood with exponential
+    hop decay (weight = hop_decay ** hop) and normalize into probabilities.
+    """
+    raw_scores: Dict[str, float] = defaultdict(float)
+    evidence: Dict[str, List[str]] = defaultdict(list)
+
+    for node_id, info in nodes.items():
+        hop = info.get("hop", 0)
+        weight = hop_decay ** hop
+
+        # Score function name if non-generic (not sub_ / FUN_)
+        name = info.get("name", "")
+        if name and not name.startswith(("sub_", "FUN_", "loc_")):
+            for dom, val in score_landmark_text(name).items():
+                raw_scores[dom] += val * weight * 1.4
+                evidence[dom].append(f"sym:{name} (hop {hop})")
+
+        # Score strings referenced by this node
+        for s in info.get("strings", []):
+            for dom, val in score_landmark_text(s).items():
+                raw_scores[dom] += val * weight * 1.6
+                short = s if len(s) <= 28 else s[:25] + "..."
+                evidence[dom].append(f'str:"{short}" (hop {hop})')
+
+        # Score imported APIs called by this node
+        for imp in info.get("imports", []):
+            for dom, val in score_landmark_text(imp).items():
+                raw_scores[dom] += val * weight * 1.8
+                evidence[dom].append(f"api:{imp} (hop {hop})")
+
+    total = sum(raw_scores.values())
+    if total <= 0:
+        return [{"domain": "Unknown / Pure Logic", "probability": 1.0, "evidence": []}]
+
+    ranked = []
+    for dom, sc in sorted(raw_scores.items(), key=lambda kv: kv[1], reverse=True):
+        ranked.append({
+            "domain": dom,
+            "probability": round(sc / total, 4),
+            "raw_score": round(sc, 3),
+            "evidence": evidence[dom][:5],
+        })
+    return ranked
+
+
+def build_context_bundle(
+    root_id: str,
+    nodes: Dict[str, Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    max_hops: int,
+    binary_name: str = "unknown",
+) -> Dict[str, Any]:
+    """Assemble the compact, token-efficient Six-Degrees JSON bundle."""
+    roles = compute_probabilistic_roles(nodes)
+    all_offsets: Dict[str, List[str]] = defaultdict(list)
+    for nid, info in nodes.items():
+        for off in info.get("offsets", []):
+            all_offsets[off].append(f"{info.get('name', nid)} (hop {info.get('hop', 0)})")
+
+    return {
+        "schema": "six-degrees-ida/v1",
+        "binary": binary_name,
+        "root": root_id,
+        "max_hops": max_hops,
+        "summary": {
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+            "top_roles": roles[:4],
+            "shared_offsets": [
+                {"offset": off, "touched_by": fn_list[:6]}
+                for off, fn_list in sorted(all_offsets.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]
+            ],
+        },
+        "nodes": list(nodes.values()),
+        "edges": edges,
+    }
+
+
+# ---------------------------------------------------------------------------
+# IDA Pro Integration (Loaded only when running inside IDA)
+# ---------------------------------------------------------------------------
+IN_IDA = False
+try:
+    import ida_funcs
+    import ida_hexrays
+    import ida_idaapi
+    import ida_kernwin
+    import ida_name
+    import ida_nalt
+    import ida_segment
+    import ida_xref
+    import idautils
+    import idc
+
+    IN_IDA = True
+except ImportError:
+    IN_IDA = False
+
+
+def _ida_is_import(ea: int) -> bool:
+    seg = ida_segment.getseg(ea)
+    if not seg:
+        return False
+    return seg.type == ida_segment.SEG_XTRN
+
+
+def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) -> Dict[str, Any]:
+    """Extract strings, imports, struct offsets, and optional pseudocode from a function."""
+    func = ida_funcs.get_func(func_ea)
+    name = ida_name.get_ea_name(func_ea) or f"sub_{func_ea:X}"
+    strings: List[str] = []
+    imports: List[str] = []
+    offsets: Set[str] = set()
+    callees: Set[int] = set()
+    callers: Set[int] = set()
+
+    if func:
+        # Walk callers (incoming code xrefs to function start)
+        for xref in idautils.XrefsTo(func.start_ea, 0):
+            if xref.iscode:
+                caller_fn = ida_funcs.get_func(xref.frm)
+                if caller_fn and caller_fn.start_ea != func.start_ea:
+                    callers.add(caller_fn.start_ea)
+
+        # Walk items inside function for callees, strings, and displacement offsets
+        for head in idautils.FuncItems(func.start_ea):
+            disasm = idc.GetDisasm(head) or ""
+            for m in OFFSET_REGEX.finditer(disasm):
+                val = m.group(1)
+                if val.startswith("0x") or int(val) >= 4:
+                    offsets.add(val)
+
+            for xref in idautils.XrefsFrom(head, 0):
+                target = xref.to
+                if xref.iscode:
+                    callee_fn = ida_funcs.get_func(target)
+                    if callee_fn and callee_fn.start_ea != func.start_ea:
+                        if _ida_is_import(callee_fn.start_ea):
+                            imp_name = ida_name.get_ea_name(callee_fn.start_ea)
+                            if imp_name:
+                                imports.append(imp_name)
+                        else:
+                            callees.add(callee_fn.start_ea)
+                    elif _ida_is_import(target):
+                        imp_name = ida_name.get_ea_name(target)
+                        if imp_name:
+                            imports.append(imp_name)
+                else:
+                    # Check for ASCII/UTF-8 string literal
+                    raw_str = idc.get_strlit_contents(target, -1, ida_nalt.STRTYPE_C)
+                    if raw_str:
+                        try:
+                            decoded = raw_str.decode("utf-8", errors="ignore").strip()
+                            if len(decoded) >= 3:
+                                strings.append(decoded[:80])
+                        except Exception:
+                            pass
+
+    pseudocode = None
+    if include_pseudocode and func and ida_hexrays.init_hexrays_plugin():
+        try:
+            cfunc = ida_hexrays.decompile(func.start_ea)
+            if cfunc:
+                pseudocode = str(cfunc)[:1800]
+        except Exception:
+            pseudocode = None
+
+    return {
+        "id": f"0x{func_ea:X}",
+        "ea": func_ea,
+        "name": name,
+        "strings": sorted(set(strings))[:10],
+        "imports": sorted(set(imports))[:12],
+        "offsets": sorted(offsets)[:12],
+        "callers": sorted(callers),
+        "callees": sorted(callees),
+        "pseudocode": pseudocode,
+    }
+
+
+def extract_khop_from_ida(root_ea: int, max_hops: int = 2, max_nodes: int = 35) -> Dict[str, Any]:
+    """BFS up to max_hops around root_ea inside IDA Pro."""
+    func = ida_funcs.get_func(root_ea)
+    if not func:
+        raise ValueError(f"No function found at cursor 0x{root_ea:X}")
+
+    start_ea = func.start_ea
+    visited: Dict[int, Dict[str, Any]] = {}
+    edges: List[Dict[str, Any]] = []
+    seen_edges: Set[Tuple[int, int, str]] = set()
+    queue: deque[Tuple[int, int]] = deque([(start_ea, 0)])
+
+    while queue and len(visited) < max_nodes:
+        cur_ea, hop = queue.popleft()
+        if cur_ea in visited:
+            continue
+
+        facts = _ida_extract_function_facts(cur_ea, include_pseudocode=(hop == 0))
+        facts["hop"] = hop
+        visited[cur_ea] = facts
+
+        if hop < max_hops:
+            for c_ea in facts["callees"]:
+                if (cur_ea, c_ea, "calls") not in seen_edges:
+                    seen_edges.add((cur_ea, c_ea, "calls"))
+                    edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{c_ea:X}", "type": "calls"})
+                if c_ea not in visited:
+                    queue.append((c_ea, hop + 1))
+
+            for p_ea in facts["callers"]:
+                if (p_ea, cur_ea, "calls") not in seen_edges:
+                    seen_edges.add((p_ea, cur_ea, "calls"))
+                    edges.append({"from": f"0x{p_ea:X}", "to": f"0x{cur_ea:X}", "type": "calls"})
+                if p_ea not in visited:
+                    queue.append((p_ea, hop + 1))
+
+    # Keep only edges where both endpoints were visited
+    valid_ids = {f"0x{ea:X}" for ea in visited}
+    clean_edges = [e for e in edges if e["from"] in valid_ids and e["to"] in valid_ids]
+
+    nodes_map = {}
+    for ea, f in visited.items():
+        nodes_map[f["id"]] = {
+            "id": f["id"],
+            "name": f["name"],
+            "hop": f["hop"],
+            "strings": f["strings"],
+            "imports": f["imports"],
+            "offsets": f["offsets"],
+            "pseudocode": f["pseudocode"],
+        }
+
+    bin_name = ida_nalt.get_root_filename() or "binary"
+    return build_context_bundle(f"0x{start_ea:X}", nodes_map, clean_edges, max_hops, bin_name)
+
+
+def run_in_ida(max_hops: int = 2) -> None:
+    ea = idc.get_screen_ea()
+    try:
+        bundle = extract_khop_from_ida(ea, max_hops=max_hops)
+    except Exception as exc:
+        ida_kernwin.msg(f"[SixDegrees] Error: {exc}\n")
+        return
+
+    out_dir = os.path.dirname(ida_nalt.get_input_file_path() or os.getcwd())
+    root_name = bundle["nodes"][0]["name"] if bundle["nodes"] else "func"
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", root_name)
+    out_path = os.path.join(out_dir, f"six_degrees_{safe_name}.json")
+
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(bundle, fh, indent=2)
+
+    ida_kernwin.msg("\n================ SIX DEGREES CONTEXT ================\n")
+    ida_kernwin.msg(f"Root: {root_name} ({bundle['root']}) | Nodes: {bundle['summary']['node_count']} | Hops: {max_hops}\n")
+    ida_kernwin.msg("Probabilistic Role Inference:\n")
+    for role in bundle["summary"]["top_roles"]:
+        pct = role["probability"] * 100.0
+        ev = ", ".join(role["evidence"][:3])
+        ida_kernwin.msg(f"  - {role['domain']:26s} {pct:5.1f}%   [{ev}]\n")
+    if bundle["summary"]["shared_offsets"]:
+        ida_kernwin.msg("Shared Struct Offsets in Neighborhood:\n")
+        for item in bundle["summary"]["shared_offsets"][:6]:
+            ida_kernwin.msg(f"  - +{item['offset']:6s} -> {', '.join(item['touched_by'][:3])}\n")
+    ida_kernwin.msg(f"Exported compact AI/Visualizer JSON -> {out_path}\n")
+    ida_kernwin.msg("=====================================================\n")
+
+
+if IN_IDA:
+    class SixDegreesPlugin(ida_idaapi.plugin_t):
+        flags = ida_idaapi.PLUGIN_KEEP
+        comment = "k-Hop Landmark & Probabilistic Context Extractor"
+        help = "Extracts a compact k-hop subgraph and probabilistic role scores around the current function."
+        wanted_name = "Six Degrees Context"
+        wanted_hotkey = "Ctrl-Shift-6"
+
+        def init(self):
+            return ida_idaapi.PLUGIN_OK
+
+        def run(self, arg):
+            run_in_ida(max_hops=2)
+
+        def term(self):
+            pass
+
+    def PLUGIN_ENTRY():
+        return SixDegreesPlugin()
+
+
+# ---------------------------------------------------------------------------
+# Standalone Demo / Verification Mode (Outside IDA)
+# ---------------------------------------------------------------------------
+def build_demo_bundle() -> Dict[str, Any]:
+    """Build a realistic stripped-binary demo graph matching sample_target/mini_sim.c."""
+    nodes = {
+        "0x140001420": {
+            "id": "0x140001420",
+            "name": "sub_140001420",
+            "hop": 0,
+            "strings": [],
+            "imports": [],
+            "offsets": ["0x10", "0x14", "0x18"],
+            "pseudocode": (
+                "void sub_140001420(void *param_1, float dmg) {\n"
+                "  float hp = *(float *)(param_1 + 0x10) - dmg;\n"
+                "  *(float *)(param_1 + 0x10) = hp;\n"
+                "  if (hp <= 0.0f) {\n"
+                "    *(int *)(param_1 + 0x18) = 0;\n"
+                "    sub_140001610(param_1);\n"
+                "  }\n"
+                "}"
+            ),
+        },
+        "0x140001610": {
+            "id": "0x140001610",
+            "name": "sub_140001610",
+            "hop": 1,
+            "strings": ["[EVENT] Player health reached 0 -> Respawn triggered"],
+            "imports": ["printf"],
+            "offsets": ["0x10", "0x14", "0x18"],
+            "pseudocode": None,
+        },
+        "0x140001200": {
+            "id": "0x140001200",
+            "name": "sub_140001200",
+            "hop": 1,
+            "strings": ["[SIM] Tick #%d pos=(%.1f, %.1f) hp=%.1f"],
+            "imports": ["printf"],
+            "offsets": ["0x00", "0x04", "0x10"],
+            "pseudocode": None,
+        },
+        "0x140001500": {
+            "id": "0x140001500",
+            "name": "sub_140001500",
+            "hop": 2,
+            "strings": [],
+            "imports": ["sin", "cos", "sqrt"],
+            "offsets": ["0x00", "0x04", "0x08"],
+            "pseudocode": None,
+        },
+        "0x140001780": {
+            "id": "0x140001780",
+            "name": "sub_140001780",
+            "hop": 2,
+            "strings": ["save_state.dat", "wb"],
+            "imports": ["fopen", "fwrite", "fclose"],
+            "offsets": ["0x10", "0x14", "0x1C"],
+            "pseudocode": None,
+        },
+    }
+    edges = [
+        {"from": "0x140001200", "to": "0x140001420", "type": "calls"},
+        {"from": "0x140001420", "to": "0x140001610", "type": "calls"},
+        {"from": "0x140001200", "to": "0x140001500", "type": "calls"},
+        {"from": "0x140001610", "to": "0x140001780", "type": "calls"},
+    ]
+    return build_context_bundle("0x140001420", nodes, edges, max_hops=2, binary_name="mini_sim.exe")
+
+
+if __name__ == "__main__":
+    if IN_IDA:
+        run_in_ida(max_hops=2)
+    else:
+        bundle = build_demo_bundle()
+        if "--json" in sys.argv:
+            print(json.dumps(bundle, indent=2))
+        else:
+            print(f"Binary: {bundle['binary']} | Root: {bundle['root']} | Nodes: {bundle['summary']['node_count']}")
+            print("Probabilistic Role Inference (Six Degrees):")
+            for r in bundle["summary"]["top_roles"]:
+                print(f"  - {r['domain']:26s} {r['probability']*100:5.1f}%  {r['evidence']}")
+            print("Shared Struct Offsets:")
+            for o in bundle["summary"]["shared_offsets"]:
+                print(f"  - +{o['offset']:4s} touched by {o['touched_by']}")

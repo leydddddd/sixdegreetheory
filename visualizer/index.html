@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Six Degrees IDA — k-Hop Landmark Visualizer</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182133;
+      --border: #253149;
+      --text: #e6edf7;
+      --muted: #8fa1bf;
+      --cyan: #38bdf8;
+      --green: #34d399;
+      --violet: #a78bfa;
+      --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      min-height: 100vh;
+      padding: 16px 20px;
+    }
+    .shell { max-width: 1320px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px;
+    }
+    h1 { font-size: 1.08rem; }
+    .sub { font-size: 0.78rem; color: var(--muted); }
+    .actions { display: flex; gap: 8px; align-items: center; }
+    .btn {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 12px; font-size: 0.8rem; font-weight: 600; cursor: pointer;
+    }
+    .btn-primary { background: var(--cyan); color: #05131f; border-color: transparent; }
+    .grid { display: grid; grid-template-columns: 1.45fr 1fr; gap: 14px; }
+    @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card h2 {
+      font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--muted); border-bottom: 1px solid var(--border); padding-bottom: 6px;
+    }
+    #graphCanvas {
+      width: 100%; height: 420px; background: #070b12; border-radius: 10px;
+      border: 1px solid #1d273b; cursor: pointer; display: block;
+    }
+    .role-row { display: flex; flex-direction: column; gap: 4px; }
+    .role-top { display: flex; justify-content: space-between; font-size: 0.84rem; }
+    .bar { height: 6px; background: #1d273b; border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--cyan); }
+    .ev { font-size: 0.72rem; color: var(--muted); }
+    pre {
+      background: #070b12; border: 1px solid #1d273b; border-radius: 8px;
+      padding: 10px; font-size: 0.78rem; color: #cde2ff; overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      font-size: 0.72rem; padding: 3px 8px; border-radius: 999px;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    }
+    .chip-amber { border-color: rgba(251,191,36,0.45); color: var(--amber); }
+    .chip-green { border-color: rgba(52,211,153,0.45); color: var(--green); }
+    .chip-violet { border-color: rgba(167,139,250,0.45); color: var(--violet); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div>
+        <h1>Six Degrees IDA — k-Hop Landmark Spider-Web</h1>
+        <p class="sub">Hover or click any node to inspect its landmarks, shared struct offsets, and probabilistic role scores.</p>
+      </div>
+      <div class="actions">
+        <label class="btn btn-primary" for="fileInput">Load Exported IDA JSON</label>
+        <input type="file" id="fileInput" accept=".json" style="display:none" />
+        <button class="btn" id="btnLoadDemo">Load Demo (mini_sim.exe)</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Relational k-Hop Neighborhood (Click or Hover a Node)</h2>
+        <canvas id="graphCanvas"></canvas>
+        <div id="nodeInspector"></div>
+      </div>
+
+      <div class="card">
+        <h2>Probabilistic Role Inference (Hop-Decayed)</h2>
+        <div id="rolesBox"></div>
+
+        <h2>Shared Struct Offsets Across Web</h2>
+        <div id="offsetsBox" class="chips"></div>
+
+        <h2>Root Pseudocode Preview</h2>
+        <pre id="pseudoBox">// Select a bundle to inspect pseudocode</pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DEMO_BUNDLE = {
+      schema: "six-degrees-ida/v1",
+      binary: "mini_sim.exe",
+      root: "0x140001420",
+      max_hops: 2,
+      summary: {
+        node_count: 5,
+        edge_count: 4,
+        top_roles: [
+          { domain: "UI / Logging / Text", probability: 0.4324, evidence: ['api:printf (hop 1)', 'api:printf (hop 1)'] },
+          { domain: "Gameplay / Entity State", probability: 0.2595, evidence: ['str:"[EVENT] Player health..." (hop 1)', 'str:"[SIM] Tick #%d ... hp=%.1f" (hop 1)'] },
+          { domain: "File / Storage I/O", probability: 0.1946, evidence: ['str:"save_state.dat" (hop 2)', 'api:fopen (hop 2)', 'api:fwrite (hop 2)'] },
+          { domain: "Math / Physics / Transform", probability: 0.1135, evidence: ['api:sin (hop 2)', 'api:cos (hop 2)', 'api:sqrt (hop 2)'] },
+        ],
+        shared_offsets: [
+          { offset: "0x10", touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)", "sub_140001200 (hop 1)", "sub_140001780 (hop 2)"] },
+          { offset: "0x14", touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)", "sub_140001780 (hop 2)"] },
+          { offset: "0x18", touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)"] },
+          { offset: "0x00", touched_by: ["sub_140001200 (hop 1)", "sub_140001500 (hop 2)"] },
+          { offset: "0x04", touched_by: ["sub_140001200 (hop 1)", "sub_140001500 (hop 2)"] },
+        ]
+      },
+      nodes: [
+        {
+          id: "0x140001420", name: "sub_140001420", hop: 0, strings: [], imports: [],
+          offsets: ["0x10", "0x14", "0x18"],
+          pseudocode: "void sub_140001420(void *param_1, float dmg) {\n  float hp = *(float *)(param_1 + 0x10) - dmg;\n  *(float *)(param_1 + 0x10) = hp;\n  if (hp <= 0.0f) {\n    *(int *)(param_1 + 0x18) = 0;\n    sub_140001610(param_1);\n  }\n}"
+        },
+        { id: "0x140001610", name: "sub_140001610", hop: 1, strings: ["[EVENT] Player health reached 0 -> Respawn triggered"], imports: ["printf"], offsets: ["0x10", "0x14", "0x18"] },
+        { id: "0x140001200", name: "sub_140001200", hop: 1, strings: ["[SIM] Tick #%d pos=(%.1f, %.1f) hp=%.1f"], imports: ["printf"], offsets: ["0x00", "0x04", "0x10"] },
+        { id: "0x140001500", name: "sub_140001500", hop: 2, strings: [], imports: ["sin", "cos", "sqrt"], offsets: ["0x00", "0x04", "0x08"] },
+        { id: "0x140001780", name: "sub_140001780", hop: 2, strings: ["save_state.dat", "wb"], imports: ["fopen", "fwrite", "fclose"], offsets: ["0x10", "0x14", "0x1C"] },
+      ],
+      edges: [
+        { from: "0x140001200", to: "0x140001420", type: "calls" },
+        { from: "0x140001420", to: "0x140001610", type: "calls" },
+        { from: "0x140001200", to: "0x140001500", type: "calls" },
+        { from: "0x140001610", to: "0x140001780", type: "calls" },
+      ]
+    };
+
+    const canvas = document.getElementById("graphCanvas");
+    const ctx = canvas.getContext("2d");
+    let currentBundle = null;
+    let layout = [];
+    let selectedId = null;
+
+    function computeLayout(bundle) {
+      const w = canvas.clientWidth || 720;
+      const h = canvas.clientHeight || 420;
+      canvas.width = w;
+      canvas.height = h;
+      const cx = w / 2, cy = h / 2;
+
+      const byHop = {};
+      for (const n of bundle.nodes) {
+        (byHop[n.hop] ||= []).push(n);
+      }
+
+      const positions = [];
+      for (const [hopStr, list] of Object.entries(byHop)) {
+        const hop = Number(hopStr);
+        const radius = hop === 0 ? 0 : Math.min(w, h) * (0.22 * hop);
+        list.forEach((n, idx) => {
+          const angle = (idx / Math.max(1, list.length)) * Math.PI * 2 - Math.PI / 2 + hop * 0.55;
+          positions.push({
+            node: n,
+            x: cx + Math.cos(angle) * radius,
+            y: cy + Math.sin(angle) * radius,
+            r: hop === 0 ? 28 : 22,
+          });
+        });
+      }
+      return positions;
+    }
+
+    function draw() {
+      if (!currentBundle) return;
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = "#070b12";
+      ctx.fillRect(0, 0, w, h);
+
+      // Concentric hop rings
+      const cx = w / 2, cy = h / 2;
+      [1, 2, 3].forEach((hop) => {
+        const rad = Math.min(w, h) * (0.22 * hop);
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.1)";
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      });
+
+      const posMap = Object.fromEntries(layout.map((p) => [p.node.id, p]));
+
+      // Edges
+      for (const e of currentBundle.edges) {
+        const a = posMap[e.from], b = posMap[e.to];
+        if (!a || !b) continue;
+        ctx.strokeStyle = "rgba(143, 161, 191, 0.45)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+
+      // Nodes
+      const hopColors = ["#38bdf8", "#34d399", "#a78bfa", "#fbbf24"];
+      for (const p of layout) {
+        const col = hopColors[Math.min(p.node.hop, hopColors.length - 1)];
+        const isSel = p.node.id === selectedId;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fillStyle = isSel ? col : "#121826";
+        ctx.fill();
+        ctx.lineWidth = isSel ? 3 : 2;
+        ctx.strokeStyle = col;
+        ctx.stroke();
+
+        ctx.fillStyle = isSel ? "#06111d" : "#e6edf7";
+        ctx.font = "bold 11px ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(`H${p.node.hop}`, p.x, p.y + 4);
+
+        ctx.fillStyle = "#e6edf7";
+        ctx.font = "12px Segoe UI, sans-serif";
+        ctx.fillText(p.node.name, p.x, p.y + p.r + 15);
+      }
+    }
+
+    function inspectNode(node) {
+      selectedId = node.id;
+      const box = document.getElementById("nodeInspector");
+      const strs = (node.strings || []).map((s) => `<span class="chip chip-amber">"${s}"</span>`).join("");
+      const imps = (node.imports || []).map((i) => `<span class="chip chip-green">${i}</span>`).join("");
+      const offs = (node.offsets || []).map((o) => `<span class="chip chip-violet">+${o}</span>`).join("");
+      box.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;">
+          <div><strong>${node.name}</strong> <span style="color:var(--muted);font-size:0.8rem">(${node.id} · Hop ${node.hop})</span></div>
+          <div class="chips">${imps || '<span class="chip">No direct imports</span>'}${strs}${offs}</div>
+        </div>
+      `;
+      draw();
+    }
+
+    function loadBundle(bundle) {
+      currentBundle = bundle;
+      layout = computeLayout(bundle);
+
+      const rolesBox = document.getElementById("rolesBox");
+      rolesBox.innerHTML = (bundle.summary?.top_roles || []).map((r) => `
+        <div class="role-row">
+          <div class="role-top"><span>${r.domain}</span><strong>${(r.probability * 100).toFixed(1)}%</strong></div>
+          <div class="bar"><div class="bar-fill" style="width:${(r.probability * 100).toFixed(1)}%"></div></div>
+          <div class="ev">${(r.evidence || []).join(" · ")}</div>
+        </div>
+      `).join("");
+
+      const offsetsBox = document.getElementById("offsetsBox");
+      offsetsBox.innerHTML = (bundle.summary?.shared_offsets || []).map((o) =>
+        `<span class="chip chip-violet" title="${o.touched_by.join(', ')}">+${o.offset} (${o.touched_by.length} fns)</span>`
+      ).join("");
+
+      const rootNode = bundle.nodes.find((n) => n.id === bundle.root) || bundle.nodes[0];
+      document.getElementById("pseudoBox").textContent = rootNode?.pseudocode || "// No pseudocode included in bundle";
+      if (rootNode) inspectNode(rootNode);
+    }
+
+    canvas.addEventListener("mousemove", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      for (const p of layout) {
+        if (Math.hypot(mx - p.x, my - p.y) <= p.r + 4) {
+          if (selectedId !== p.node.id) inspectNode(p.node);
+          return;
+        }
+      }
+    });
+
+    document.getElementById("btnLoadDemo").addEventListener("click", () => loadBundle(DEMO_BUNDLE));
+    document.getElementById("fileInput").addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try { loadBundle(JSON.parse(reader.result)); }
+        catch (err) { alert("Invalid JSON bundle: " + err.message); }
+      };
+      reader.readAsText(file);
+    });
+
+    window.addEventListener("resize", () => { if (currentBundle) { layout = computeLayout(currentBundle); draw(); } });
+    loadBundle(DEMO_BUNDLE);
+  </script>
+</body>
+</html>
