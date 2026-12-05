@@ -1,0 +1,35 @@
+# Six Degrees IDA — Roadmap & Tracking
+
+## Stage 1 — Single-Function k-Hop Context Extractor (Complete)
+
+- [x] Core k-hop BFS + hop-decayed probabilistic domain scoring (`6701451`)
+- [x] Token-based landmark matching (camelCase / `_` splitting), PE IAT + ELF `.plt` import resolution, x86 + ARM64 struct offsets, CRT & hub filtering (`a85f20e`)
+- [x] **Point 1:** IDF ubiquity damping (`1 / log2(max(2, xref_count))`), generic OS plumbing stop-list, Winsock overrides, and low-weight *Concurrency / Sync* domain (`f53be82`)
+- [x] **Point 2:** UTF-16 / wide string extraction (`STRTYPE_C_16`) with printable-string validation + `std::vector` container guard (`1d8f23d`)
+- [x] **Point 3:** Adaptive hop expansion (2 → 3 hops when sparse/weak) + bounded caller (`caller_cap=64`) and instruction (`max_insns=1500`) scans for large binaries (`b8f1373`)
+- [x] **Wrap-up:** Confidence tiers (`high`/`medium`/`low`/`none`), visualizer HTML escaping, and 3-hop ring scaling (`c52a0c1`)
+
+### Stage 1 Leftovers (Revisit Across New Environments)
+
+1. **C++ Symbol Demangling (`ida_name.demangle_name`):**
+   Demangle MSVC (`?...@@...`) and Itanium (`_Z...` on Linux/Android) symbols before display and tokenization so evidence labels are cleaner and easier to read.
+2. **ARM64 ELF (`lib*.so`) Live Verification:**
+   Validate ARM64 `#0x...` offset extraction, `.plt` / `.plt.got` thunk resolution, and JNI/Android scoring against a real unpacked Android `libil2cpp.so` (or other NDK `.so`).
+3. **Indirect / Virtual Calls Boundary:**
+   Static `XrefsFrom` does not cross indirect calls (`call [rax+0x28]`, vtable dispatch, function pointers). Consider optional vtable/RTTI heuristics or explicitly flagging high indirect-call density in a function's summary.
+4. **External / Custom Domain Profiles:**
+   Allow loading extra domain keyword packs (e.g., Crypto, Anti-Cheat, Audio, Graphics/D3D/Vulkan) from an external JSON file without editing `six_degrees_ida.py`.
+
+---
+
+## Stage 2 — Reverse Six Degrees (Whole-Binary Landmark Mapping)
+
+- [x] **Step 2.1 — Landmark Seed Collector:** Enumerate high-signal imports and exports across the entire binary, score them with IDF damping, and group seeds by domain in <1s.
+- [ ] **Step 2.2 — Outward 2-Hop Propagation:** Walk 1–2 hops backwards from collected seeds to score unnamed `sub_*` functions across the binary and rank top candidates per domain.
+- [ ] **Step 2.3 — Exportable Subsystem Map:** Export a compact `six_degrees_map.json` summary (plus IDA output table) so analysts can jump directly to high-confidence `sub_*` clusters.
+
+---
+
+## Stage 3 — AI-Assisted Semantic Synthesis
+
+- [ ] Combine compact k-hop bundles + selective pseudocode (root + top hop-1 landmark) to propose function names, struct field types, and IDA comments via MCP.

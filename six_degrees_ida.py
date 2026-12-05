@@ -184,6 +184,29 @@ def extract_offsets_from_disasm(disasm: str) -> Set[str]:
     return found
 
 
+def looks_obfuscated_symbol(name: str) -> bool:
+    """
+    Detect randomly generated / obfuscated identifiers (e.g. BeeByte / ProGuard /
+    IL2CPP export scrambling like 'CZMAdGCNhMB', 'EtWUi_CxVsQ', 'aqCuDAzegHP')
+    characterized by many erratic case transitions producing 1-2 char fragments.
+    """
+    if not name or len(name) < 8 or any(c in name for c in ("@", "?", "::", " ")):
+        return False
+    compact = name.replace("_", "")
+    if len(compact) < 8 or not compact.isalpha():
+        return False
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", compact)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    frags = spaced.split()
+    # Real camelCase identifiers (e.g. CreateNLSocket, GetNetworkParams) have
+    # readable words; random gibberish fragments into many tiny 1-2 char pieces.
+    if len(frags) >= 4:
+        tiny = sum(1 for f in frags if len(f) <= 2)
+        if tiny >= 2 and (tiny / len(frags)) >= 0.45:
+            return True
+    return False
+
+
 def is_plausible_string(text: str) -> bool:
     """Filter out binary garbage accidentally decoded as UTF-16/UTF-8 strings."""
     if not text or len(text) < 3:
@@ -211,6 +234,9 @@ def score_landmark_text(text: str, is_api: bool = False) -> Dict[str, float]:
     # Guard against C++ STL containers (std::vector is a dynamic array, not a 3D math vector)
     if "std" in tokens:
         tokens.discard("vector")
+    # Guard against OS file-deletion APIs (DeleteFileW) false-matching Memory 'delete'
+    if tokens & {"file", "volume", "directory", "registry", "key"}:
+        tokens.discard("delete")
 
     # If an API/symbol is clearly a low-level synchronization primitive (e.g.
     # Baselib_SystemFutex_Wait@il2cpp_baselib), score it only as Concurrency/Sync
@@ -350,6 +376,7 @@ def build_context_bundle(
 # ---------------------------------------------------------------------------
 IN_IDA = False
 try:
+    import ida_entry
     import ida_funcs
     import ida_hexrays
     import ida_idaapi
@@ -652,6 +679,107 @@ def extract_khop_from_ida(
         bin_name,
         effective_hops=effective_hops,
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 (Step 2.1): Whole-Binary Landmark Seed Collector
+# ---------------------------------------------------------------------------
+def collect_landmark_seeds_from_ida(
+    min_weight: float = 0.12,
+    max_seeds_per_domain: int = 40,
+    include_exports: bool = True,
+) -> Dict[str, Any]:
+    """
+    Fast, whole-binary seed discovery (O(imports + exports), no full-binary scan).
+    Collects domain-matching imported APIs and named exports, scores each with
+    IDF ubiquity damping, and groups them by behavioral domain for Stage 2
+    outward propagation.
+    """
+    seeds_by_domain: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    seen_ea: Set[int] = set()
+    total_imports = 0
+    total_exports = 0
+
+    def _consider_symbol(ea: int, raw_name: str, module: str, kind: str) -> None:
+        if not raw_name or ea == ida_idaapi.BADADDR or ea in seen_ea:
+            return
+        clean = _ida_clean_import_name(raw_name)
+        if not clean or is_crt_boilerplate(clean) or looks_obfuscated_symbol(clean):
+            return
+        hits = score_landmark_text(clean, is_api=(kind == "import"))
+        if not hits:
+            return
+
+        # Count incoming xrefs; skip unused symbols (0 callers)
+        xref_cnt = 0
+        for _ in idautils.XrefsTo(ea, 0):
+            xref_cnt += 1
+            if xref_cnt >= 512:
+                break
+        if xref_cnt == 0:
+            return
+
+        damp = idf_damping(xref_cnt)
+        added = False
+        for dom, val in hits.items():
+            dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
+            weight = round(val * dom_w * damp, 4)
+            if weight < min_weight:
+                continue
+            seeds_by_domain[dom].append({
+                "ea": f"0x{ea:X}",
+                "ea_int": ea,
+                "name": clean,
+                "module": module,
+                "kind": kind,
+                "xref_count": xref_cnt,
+                "weight": weight,
+            })
+            added = True
+        if added:
+            seen_ea.add(ea)
+
+    # 1. Enumerate PE/ELF/Mach-O import tables
+    nimps = ida_nalt.get_import_module_qty()
+    for i in range(nimps):
+        mod_name = ida_nalt.get_import_module_name(i) or f"mod_{i}"
+
+        def _imp_cb(ea: int, name: str, ordinal: int) -> bool:
+            nonlocal total_imports
+            total_imports += 1
+            if name:
+                _consider_symbol(ea, name, mod_name, "import")
+            return True
+
+        ida_nalt.enum_import_names(i, _imp_cb)
+
+    # 2. Enumerate named exports (useful for DLLs / .so libraries with public APIs)
+    if include_exports:
+        for i in range(ida_entry.get_entry_qty()):
+            ord_ = ida_entry.get_entry_ordinal(i)
+            ea = ida_entry.get_entry(ord_)
+            name = ida_entry.get_entry_name(ord_) or ""
+            total_exports += 1
+            if name:
+                _consider_symbol(ea, name, "export", "export")
+
+    # Sort each domain's seeds by highest specificity (weight desc, then fewer xrefs)
+    ranked_domains: Dict[str, List[Dict[str, Any]]] = {}
+    for dom, items in sorted(seeds_by_domain.items(), key=lambda kv: len(kv[1]), reverse=True):
+        items.sort(key=lambda x: (-x["weight"], x["xref_count"], x["name"]))
+        ranked_domains[dom] = [
+            {k: v for k, v in item.items() if k != "ea_int"}
+            for item in items[:max_seeds_per_domain]
+        ]
+
+    return {
+        "binary": ida_nalt.get_root_filename() or "binary",
+        "total_imports_scanned": total_imports,
+        "total_exports_scanned": total_exports,
+        "total_seeds": sum(len(v) for v in ranked_domains.values()),
+        "domain_counts": {dom: len(v) for dom, v in ranked_domains.items()},
+        "seeds_by_domain": ranked_domains,
+    }
 
 
 def run_in_ida(max_hops: int = 2) -> None:
