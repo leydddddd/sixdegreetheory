@@ -435,6 +435,16 @@ def build_context_bundle(
         {"offset": off, "touched_by": fn_list[:6]}
         for off, fn_list in sorted(all_offsets.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]
     ]
+    all_globals: Dict[str, List[str]] = defaultdict(list)
+    for nid, info in nodes.items():
+        for g in info.get("globals", []):
+            all_globals[g].append(f"{info.get('name', nid)} (hop {info.get('hop', 0)})")
+    shared_globals = [
+        {"global": g, "touched_by": fn_list[:6]}
+        for g, fn_list in sorted(all_globals.items(), key=lambda kv: len(kv[1]), reverse=True)[:10]
+        if len(fn_list) >= 2
+    ]
+
     root_name = nodes.get(root_id, {}).get("name", root_id)
     local_suggestion = evaluate_local_suggestion(
         root_id=root_id,
@@ -459,6 +469,7 @@ def build_context_bundle(
             "total_raw_score": total_raw,
             "top_roles": roles[:4],
             "shared_offsets": shared_offsets,
+            "shared_globals": shared_globals,
             "local_suggestion": local_suggestion,
         },
         "nodes": list(nodes.values()),
@@ -657,19 +668,31 @@ def _ida_read_string_literal(ea: int) -> str | None:
     return None
 
 
+def _ida_is_data_global(ea: int) -> bool:
+    """Return True if `ea` points into a writable/static data segment (potential singleton/global)."""
+    seg = ida_segment.getseg(ea)
+    if not seg:
+        return False
+    if seg.type in (ida_segment.SEG_DATA, ida_segment.SEG_BSS):
+        return True
+    seg_name = (ida_segment.get_segm_name(seg) or "").lower()
+    return seg_name in (".data", ".bss", ".data.rel.ro", "__data", "__bss")
+
+
 def _ida_extract_function_facts(
     func_ea: int,
     include_pseudocode: bool = False,
     caller_cap: int = 64,
     max_insns: int = 1500,
 ) -> Dict[str, Any]:
-    """Extract strings, imports, struct offsets, and optional pseudocode from a function."""
+    """Extract strings, imports, struct offsets, shared globals, and optional pseudocode."""
     func = ida_funcs.get_func(func_ea)
     name = ida_name.get_ea_name(func_ea) or f"sub_{func_ea:X}"
     strings: List[str] = []
     imports: List[str] = []
     import_xrefs: Dict[str, int] = {}
     offsets: Set[str] = set()
+    globals_touched: Set[str] = set()
     callees: Set[int] = set()
     callers: Set[int] = set()
 
@@ -720,6 +743,9 @@ def _ida_extract_function_facts(
                     decoded = _ida_read_string_literal(target)
                     if decoded:
                         strings.append(decoded)
+                    elif _ida_is_data_global(target):
+                        gname = ida_name.get_ea_name(target) or f"unk_{target:X}"
+                        globals_touched.add(f"{gname} (0x{target:X})")
 
     pseudocode = None
     if include_pseudocode and func and ida_hexrays.init_hexrays_plugin():
@@ -739,6 +765,7 @@ def _ida_extract_function_facts(
         "imports": top_imports,
         "import_xrefs": {k: import_xrefs[k] for k in top_imports if k in import_xrefs},
         "offsets": sorted(offsets)[:12],
+        "globals": sorted(globals_touched)[:12],
         "callers": sorted(callers),
         "callees": sorted(callees),
         "pseudocode": pseudocode,
@@ -817,6 +844,7 @@ def extract_khop_from_ida(
                 "imports": f["imports"],
                 "import_xrefs": f.get("import_xrefs", {}),
                 "offsets": f["offsets"],
+                "globals": f.get("globals", []),
                 "pseudocode": f["pseudocode"],
             }
             for f in visited.values()
@@ -1138,6 +1166,212 @@ def propagate_landmarks_from_ida(
             "domain_candidate_counts": {dom: len(items) for dom, items in candidates_by_domain.items()},
         },
         "top_by_domain": ranked_map,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Goal-Directed Anchor Search (Keyword / String / Symbol -> Six Degrees Hunt)
+# ---------------------------------------------------------------------------
+def hunt_keyword_neighborhood_from_ida(
+    keywords: List[str] | str,
+    max_anchors: int = 25,
+    max_hops: int = 2,
+    hop_decay: float = 0.5,
+    caller_cap: int = 64,
+    top_functions: int = 15,
+    scan_strings: bool = True,
+    max_string_scan: int = 60000,
+) -> Dict[str, Any]:
+    """
+    Goal-directed RE data hunt: find strings and named symbols matching `keywords`,
+    propagate 1..max_hops backwards along callers, and surface the top unnamed
+    functions + shared global pointers + shared struct offsets converging on those anchors.
+    """
+    if isinstance(keywords, str):
+        kw_list = [k.strip().lower() for k in re.split(r"[,;\s]+", keywords) if k.strip()]
+    else:
+        kw_list = [k.strip().lower() for k in keywords if k and k.strip()]
+    if not kw_list:
+        raise ValueError("Provide at least one keyword to hunt.")
+
+    anchors: List[Dict[str, Any]] = []
+    seen_anchor_ea: Set[int] = set()
+
+    def _matches(text: str) -> str | None:
+        low = text.lower()
+        for kw in kw_list:
+            if kw in low:
+                return kw
+        return None
+
+    # 1. Fast scan of named symbols (exports, imports, named funcs/globals)
+    for ea, name in idautils.Names():
+        if len(anchors) >= max_anchors:
+            break
+        if not name or name.startswith(("sub_", "loc_", "unk_", "off_", "byte_", "word_", "dword_", "qword_", "jpt_")):
+            continue
+        if is_crt_boilerplate(name) or looks_obfuscated_symbol(name):
+            continue
+        hit_kw = _matches(name)
+        if not hit_kw:
+            continue
+        resolved_ea = _ida_resolve_plt_seed_ea(ea)
+        if resolved_ea in seen_anchor_ea:
+            continue
+        # Ensure anchor has at least 1 incoming xref
+        xref_cnt = 0
+        for _ in idautils.XrefsTo(resolved_ea, 0):
+            xref_cnt += 1
+            if xref_cnt >= 256:
+                break
+        if xref_cnt == 0:
+            continue
+        seen_anchor_ea.add(resolved_ea)
+        anchors.append({
+            "ea": f"0x{resolved_ea:X}",
+            "ea_int": resolved_ea,
+            "kind": "symbol",
+            "label": name[:80],
+            "matched_keyword": hit_kw,
+            "xref_count": xref_cnt,
+            "weight": round(idf_damping(xref_cnt), 4),
+        })
+
+    # 2. Bounded scan of IDA's already-indexed string list (no full-binary rescan)
+    if scan_strings and len(anchors) < max_anchors:
+        for idx, s in enumerate(idautils.Strings()):
+            if idx >= max_string_scan or len(anchors) >= max_anchors:
+                break
+            txt = str(s)
+            if len(txt) < 4:
+                continue
+            hit_kw = _matches(txt)
+            if not hit_kw or s.ea in seen_anchor_ea:
+                continue
+            xref_cnt = 0
+            for _ in idautils.XrefsTo(s.ea, 0):
+                xref_cnt += 1
+                if xref_cnt >= 256:
+                    break
+            if xref_cnt == 0:
+                continue
+            seen_anchor_ea.add(s.ea)
+            anchors.append({
+                "ea": f"0x{s.ea:X}",
+                "ea_int": s.ea,
+                "kind": "string",
+                "label": txt[:80],
+                "matched_keyword": hit_kw,
+                "xref_count": xref_cnt,
+                "weight": round(idf_damping(xref_cnt) * 1.2, 4),
+            })
+
+    # 3. Propagate 1..max_hops backwards from every matched anchor
+    best_contrib: Dict[Tuple[int, str], Tuple[float, str]] = {}
+    for anc in anchors:
+        anc_ea = anc["ea_int"]
+        anc_label = f'{anc["kind"]}:"{anc["label"][:36]}"'
+        base_w = anc["weight"]
+
+        frontier: List[Tuple[int, int, str]] = [(anc_ea, 0, anc_label)]
+        visited: Set[int] = {anc_ea}
+
+        while frontier:
+            cur_ea, dist, via = frontier.pop(0)
+            if dist >= max_hops:
+                continue
+            callers: List[int] = []
+            seen_c: Set[int] = set()
+            for xr in idautils.XrefsTo(cur_ea, 0):
+                fn = ida_funcs.get_func(xr.frm)
+                if not fn or fn.start_ea == cur_ea or fn.start_ea in seen_c:
+                    continue
+                fname = ida_name.get_ea_name(fn.start_ea) or f"sub_{fn.start_ea:X}"
+                if is_crt_boilerplate(fname):
+                    continue
+                seen_c.add(fn.start_ea)
+                callers.append(fn.start_ea)
+                if len(callers) > caller_cap:
+                    break
+
+            if dist > 0 and len(callers) > 60:
+                continue
+
+            next_dist = dist + 1
+            score_add = base_w * (hop_decay ** next_dist)
+
+            for c_ea in callers:
+                c_fn = ida_funcs.get_func(c_ea)
+                is_thunk = bool(c_fn and (_ida_is_import(c_ea) or (c_fn.flags & ida_funcs.FUNC_THUNK)))
+                if is_thunk:
+                    if c_ea not in visited:
+                        visited.add(c_ea)
+                        frontier.append((c_ea, dist, via))
+                    continue
+
+                key = (c_ea, anc_label)
+                ev = f"{anc_label} ({next_dist}-hop)" if dist == 0 else f"{anc_label} ({next_dist}-hop via {via})"
+                prev = best_contrib.get(key)
+                if prev is None or score_add > prev[0]:
+                    best_contrib[key] = (score_add, ev)
+
+                if c_ea not in visited and next_dist < max_hops:
+                    visited.add(c_ea)
+                    c_name = ida_name.get_ea_name(c_ea) or f"sub_{c_ea:X}"
+                    frontier.append((c_ea, next_dist, c_name))
+
+    # 4. Rank converging functions and collect shared globals & offsets across top hits
+    fn_scores: Dict[int, float] = defaultdict(float)
+    fn_evidence: Dict[int, List[str]] = defaultdict(list)
+    for (func_ea, _anc_label), (val, ev) in best_contrib.items():
+        fn_scores[func_ea] += val
+        fn_evidence[func_ea].append(ev)
+
+    ranked_eas = sorted(fn_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:top_functions]
+    top_hits: List[Dict[str, Any]] = []
+    cluster_globals: Dict[str, List[str]] = defaultdict(list)
+    cluster_offsets: Dict[str, List[str]] = defaultdict(list)
+
+    for func_ea, sc in ranked_eas:
+        facts = _ida_extract_function_facts(func_ea, include_pseudocode=False, caller_cap=32, max_insns=800)
+        seg = ida_segment.getseg(func_ea)
+        seg_name = ida_segment.get_segm_name(seg) if seg else "unknown"
+        for g in facts["globals"]:
+            cluster_globals[g].append(facts["name"])
+        for off in facts["offsets"]:
+            cluster_offsets[off].append(facts["name"])
+
+        top_hits.append({
+            "id": facts["id"],
+            "name": facts["name"],
+            "segment": seg_name,
+            "score": round(sc, 3),
+            "anchor_hits": len(fn_evidence[func_ea]),
+            "evidence": sorted(set(fn_evidence[func_ea]))[:5],
+            "globals": facts["globals"][:6],
+            "offsets": facts["offsets"][:8],
+            "strings": facts["strings"][:4],
+            "imports": facts["imports"][:6],
+        })
+
+    return {
+        "schema": "six-degrees-hunt/v1",
+        "binary": ida_nalt.get_root_filename() or "binary",
+        "keywords": kw_list,
+        "anchors_found": len(anchors),
+        "anchors": [{k: v for k, v in a.items() if k != "ea_int"} for a in anchors[:15]],
+        "total_functions_reached": len(fn_scores),
+        "shared_globals": [
+            {"global": g, "touched_by": sorted(set(fns))[:6]}
+            for g, fns in sorted(cluster_globals.items(), key=lambda kv: len(set(kv[1])), reverse=True)[:10]
+            if len(set(fns)) >= 2
+        ],
+        "shared_offsets": [
+            {"offset": o, "touched_by": sorted(set(fns))[:6]}
+            for o, fns in sorted(cluster_offsets.items(), key=lambda kv: len(set(kv[1])), reverse=True)[:10]
+            if len(set(fns)) >= 2
+        ],
+        "top_functions": top_hits,
     }
 
 
