@@ -462,6 +462,80 @@ def build_context_bundle(
     }
 
 
+def build_ai_prompt_pack(
+    bundle: Dict[str, Any],
+    max_pseudocode_chars: int = 1200,
+) -> Dict[str, Any]:
+    """
+    Stage 3.2 (Optional Last-Resort / Speed-Up AI Prompt Pack):
+    Distill a Six Degrees bundle into a minimal ~350-700 token prompt containing
+    only the deterministic summary, shared struct offsets, informative hop-1
+    landmarks, and trimmed root pseudocode — never dumping full neighbor bodies.
+    """
+    summary = bundle.get("summary", {})
+    local_sug = summary.get("local_suggestion", {})
+    nodes = bundle.get("nodes", [])
+    root_id = bundle.get("root", "")
+    root_node = next((n for n in nodes if n.get("id") == root_id), nodes[0] if nodes else {})
+
+    roles_lines = [
+        f"- {r['domain']}: {r['probability']*100:.1f}% ({', '.join(r.get('evidence', [])[:3])})"
+        for r in summary.get("top_roles", [])[:3]
+    ]
+    offset_lines = [
+        f"- +{o['offset']} (touched by {len(o.get('touched_by', []))} fns: {', '.join(o.get('touched_by', [])[:3])})"
+        for o in summary.get("shared_offsets", [])[:6]
+    ]
+    hop1_lines = []
+    for n in nodes:
+        if n.get("hop") == 1 and (n.get("strings") or n.get("imports")):
+            parts = []
+            if n.get("imports"):
+                parts.append("apis=" + ",".join(n["imports"][:5]))
+            if n.get("strings"):
+                parts.append("strs=" + " | ".join(f'"{s[:40]}"' for s in n["strings"][:3]))
+            hop1_lines.append(f"- {n.get('name')} ({n.get('id')}): {'; '.join(parts)}")
+        if len(hop1_lines) >= 6:
+            break
+
+    pseudo = (root_node.get("pseudocode") or "// Pseudocode unavailable").strip()
+    if len(pseudo) > max_pseudocode_chars:
+        pseudo = pseudo[:max_pseudocode_chars] + "\n// [truncated]"
+
+    prompt_parts = [
+        f"Binary: {bundle.get('binary')} | Target: {root_node.get('name')} ({root_id})",
+        f"Local Confidence: {summary.get('confidence', 'unknown').upper()} | Escalation Reasons: {', '.join(local_sug.get('ai_reasons', [])) or 'manual'}",
+        "",
+        "Neighborhood Roles:",
+        *(roles_lines or ["- None"]),
+        "",
+        "Shared Struct Offsets:",
+        *(offset_lines or ["- None"]),
+        "",
+        "Informative Hop-1 Neighbors:",
+        *(hop1_lines or ["- None"]),
+        "",
+        "Root Pseudocode:",
+        "```c",
+        pseudo,
+        "```",
+        "",
+        'Respond ONLY with compact JSON: {"suggested_name": "snake_or_camel_name", "summary_comment": "1-sentence role", "struct_fields": {"0xOFF": "field_name"}}',
+    ]
+    prompt_text = "\n".join(prompt_parts)
+    est_tokens = max(1, len(prompt_text) // 4)
+
+    return {
+        "schema": "six-degrees-ai-prompt/v1",
+        "root": root_id,
+        "needs_ai": bool(local_sug.get("needs_ai", True)),
+        "ai_reasons": local_sug.get("ai_reasons", []),
+        "estimated_tokens": est_tokens,
+        "local_suggestion": local_sug,
+        "prompt": prompt_text,
+    }
+
+
 # ---------------------------------------------------------------------------
 # IDA Pro Integration (Loaded only when running inside IDA)
 # ---------------------------------------------------------------------------
@@ -1069,6 +1143,15 @@ def run_in_ida(max_hops: int = 2) -> None:
         ida_kernwin.msg("Shared Struct Offsets in Neighborhood:\n")
         for item in bundle["summary"]["shared_offsets"][:6]:
             ida_kernwin.msg(f"  - +{item['offset']:6s} -> {', '.join(item['touched_by'][:3])}\n")
+    local_sug = bundle["summary"].get("local_suggestion", {})
+    if local_sug:
+        ida_kernwin.msg(f"Local Suggestion ($0): name={local_sug.get('suggested_name')} | solved_locally={local_sug.get('solved_locally')}\n")
+        if local_sug.get("needs_ai"):
+            pack = build_ai_prompt_pack(bundle)
+            ida_kernwin.msg(
+                f"AI Escalation Optional: reasons={local_sug.get('ai_reasons')} "
+                f"(compact prompt ~{pack['estimated_tokens']} tokens)\n"
+            )
     ida_kernwin.msg(f"Exported compact AI/Visualizer JSON -> {out_path}\n")
     ida_kernwin.msg("=====================================================\n")
 
@@ -1242,6 +1325,10 @@ if __name__ == "__main__":
         bundle = build_demo_bundle()
         if "--json" in sys.argv:
             print(json.dumps(bundle, indent=2))
+        elif "--ai-prompt" in sys.argv:
+            pack = build_ai_prompt_pack(bundle)
+            print(f"[Estimated Tokens: ~{pack['estimated_tokens']} | needs_ai={pack['needs_ai']}]")
+            print(pack["prompt"])
         else:
             conf = bundle["summary"].get("confidence", "unknown").upper()
             raw_sc = bundle["summary"].get("total_raw_score", 0.0)
