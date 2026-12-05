@@ -154,6 +154,14 @@
     let layout = [];
     let selectedId = null;
 
+    function esc(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
     function computeLayout(bundle) {
       const w = canvas.clientWidth || 720;
       const h = canvas.clientHeight || 420;
@@ -162,14 +170,17 @@
       const cx = w / 2, cy = h / 2;
 
       const byHop = {};
+      let maxHop = 1;
       for (const n of bundle.nodes) {
         (byHop[n.hop] ||= []).push(n);
+        if (n.hop > maxHop) maxHop = n.hop;
       }
+      const ringStep = maxHop >= 3 ? 0.145 : 0.22;
 
       const positions = [];
       for (const [hopStr, list] of Object.entries(byHop)) {
         const hop = Number(hopStr);
-        const radius = hop === 0 ? 0 : Math.min(w, h) * (0.22 * hop);
+        const radius = hop === 0 ? 0 : Math.min(w, h) * (ringStep * hop);
         list.forEach((n, idx) => {
           const angle = (idx / Math.max(1, list.length)) * Math.PI * 2 - Math.PI / 2 + hop * 0.55;
           positions.push({
@@ -191,8 +202,10 @@
 
       // Concentric hop rings
       const cx = w / 2, cy = h / 2;
+      const maxHop = Math.max(1, ...(currentBundle.nodes || []).map((n) => n.hop || 0));
+      const ringStep = maxHop >= 3 ? 0.145 : 0.22;
       [1, 2, 3].forEach((hop) => {
-        const rad = Math.min(w, h) * (0.22 * hop);
+        const rad = Math.min(w, h) * (ringStep * hop);
         ctx.strokeStyle = "rgba(56, 189, 248, 0.1)";
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
@@ -242,12 +255,12 @@
     function inspectNode(node) {
       selectedId = node.id;
       const box = document.getElementById("nodeInspector");
-      const strs = (node.strings || []).map((s) => `<span class="chip chip-amber">"${s}"</span>`).join("");
-      const imps = (node.imports || []).map((i) => `<span class="chip chip-green">${i}</span>`).join("");
-      const offs = (node.offsets || []).map((o) => `<span class="chip chip-violet">+${o}</span>`).join("");
+      const strs = (node.strings || []).map((s) => `<span class="chip chip-amber">"${esc(s)}"</span>`).join("");
+      const imps = (node.imports || []).map((i) => `<span class="chip chip-green">${esc(i)}</span>`).join("");
+      const offs = (node.offsets || []).map((o) => `<span class="chip chip-violet">+${esc(o)}</span>`).join("");
       box.innerHTML = `
         <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;">
-          <div><strong>${node.name}</strong> <span style="color:var(--muted);font-size:0.8rem">(${node.id} · Hop ${node.hop})</span></div>
+          <div><strong>${esc(node.name)}</strong> <span style="color:var(--muted);font-size:0.8rem">(${esc(node.id)} · Hop ${node.hop})</span></div>
           <div class="chips">${imps || '<span class="chip">No direct imports</span>'}${strs}${offs}</div>
         </div>
       `;
@@ -259,17 +272,28 @@
       layout = computeLayout(bundle);
 
       const rolesBox = document.getElementById("rolesBox");
-      rolesBox.innerHTML = (bundle.summary?.top_roles || []).map((r) => `
+      const conf = (bundle.summary?.confidence || "unknown").toUpperCase();
+      const rawScore = bundle.summary?.total_raw_score;
+      const effHops = bundle.effective_hops ?? bundle.max_hops ?? 2;
+      const hopText = bundle.adaptive_expanded ? `${effHops} hops (adaptive)` : `${effHops} hops`;
+      const confColor = conf === "HIGH" ? "#34d399" : conf === "MEDIUM" ? "#38bdf8" : conf === "LOW" ? "#fbbf24" : "#8fa1bf";
+      const metaBar = `
+        <div class="chips" style="margin-bottom:10px;">
+          <span class="chip" style="border-color:${confColor};color:${confColor};">Confidence: ${esc(conf)}${rawScore != null ? ` (${Number(rawScore).toFixed(2)})` : ""}</span>
+          <span class="chip">${esc(hopText)} · ${bundle.summary?.node_count ?? bundle.nodes.length} nodes</span>
+        </div>
+      `;
+      rolesBox.innerHTML = metaBar + (bundle.summary?.top_roles || []).map((r) => `
         <div class="role-row">
-          <div class="role-top"><span>${r.domain}</span><strong>${(r.probability * 100).toFixed(1)}%</strong></div>
+          <div class="role-top"><span>${esc(r.domain)}</span><strong>${(r.probability * 100).toFixed(1)}%</strong></div>
           <div class="bar"><div class="bar-fill" style="width:${(r.probability * 100).toFixed(1)}%"></div></div>
-          <div class="ev">${(r.evidence || []).join(" · ")}</div>
+          <div class="ev">${(r.evidence || []).map(esc).join(" · ")}</div>
         </div>
       `).join("");
 
       const offsetsBox = document.getElementById("offsetsBox");
       offsetsBox.innerHTML = (bundle.summary?.shared_offsets || []).map((o) =>
-        `<span class="chip chip-violet" title="${o.touched_by.join(', ')}">+${o.offset} (${o.touched_by.length} fns)</span>`
+        `<span class="chip chip-violet" title="${esc((o.touched_by || []).join(', '))}">+${esc(o.offset)} (${(o.touched_by || []).length} fns)</span>`
       ).join("");
 
       const rootNode = bundle.nodes.find((n) => n.id === bundle.root) || bundle.nodes[0];

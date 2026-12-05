@@ -293,6 +293,17 @@ def compute_probabilistic_roles(
     return ranked
 
 
+def classify_confidence(total_raw_score: float) -> str:
+    """Classify overall landmark evidence strength independent of normalized percentages."""
+    if total_raw_score <= 0.0:
+        return "none"
+    if total_raw_score < 0.75:
+        return "low"
+    if total_raw_score < 2.0:
+        return "medium"
+    return "high"
+
+
 def build_context_bundle(
     root_id: str,
     nodes: Dict[str, Dict[str, Any]],
@@ -303,6 +314,8 @@ def build_context_bundle(
 ) -> Dict[str, Any]:
     """Assemble the compact, token-efficient Six-Degrees JSON bundle."""
     roles = compute_probabilistic_roles(nodes)
+    total_raw = round(sum(r.get("raw_score", 0.0) for r in roles), 3)
+    confidence = classify_confidence(total_raw)
     all_offsets: Dict[str, List[str]] = defaultdict(list)
     for nid, info in nodes.items():
         for off in info.get("offsets", []):
@@ -319,6 +332,8 @@ def build_context_bundle(
         "summary": {
             "node_count": len(nodes),
             "edge_count": len(edges),
+            "confidence": confidence,
+            "total_raw_score": total_raw,
             "top_roles": roles[:4],
             "shared_offsets": [
                 {"offset": off, "touched_by": fn_list[:6]}
@@ -614,10 +629,11 @@ def extract_khop_from_ida(
     effective_hops = max_hops
     _run_bfs(max_hops)
 
-    # Adaptive expansion: if 2 hops yielded zero domain landmarks and budget remains, stretch to 3 hops
+    # Adaptive expansion: if 2 hops yielded no or weak plumbing-only evidence and budget remains, stretch to 3 hops
     if adaptive_max_hops > max_hops and frontier and len(visited) < max_nodes:
         prelim_roles = compute_probabilistic_roles(_build_nodes_map())
-        if prelim_roles and prelim_roles[0]["domain"] == "Unknown / Pure Logic":
+        prelim_raw = sum(r.get("raw_score", 0.0) for r in prelim_roles)
+        if classify_confidence(prelim_raw) in ("none", "low"):
             queue.extend(frontier)
             frontier.clear()
             effective_hops = adaptive_max_hops
@@ -656,8 +672,13 @@ def run_in_ida(max_hops: int = 2) -> None:
 
     eff_hops = bundle.get("effective_hops", max_hops)
     hop_label = f"{eff_hops} (adaptive)" if bundle.get("adaptive_expanded") else str(eff_hops)
+    conf = bundle["summary"].get("confidence", "unknown").upper()
+    raw_sc = bundle["summary"].get("total_raw_score", 0.0)
     ida_kernwin.msg("\n================ SIX DEGREES CONTEXT ================\n")
-    ida_kernwin.msg(f"Root: {root_name} ({bundle['root']}) | Nodes: {bundle['summary']['node_count']} | Hops: {hop_label}\n")
+    ida_kernwin.msg(
+        f"Root: {root_name} ({bundle['root']}) | Nodes: {bundle['summary']['node_count']} "
+        f"| Hops: {hop_label} | Confidence: {conf} (raw={raw_sc:.2f})\n"
+    )
     ida_kernwin.msg("Probabilistic Role Inference:\n")
     for role in bundle["summary"]["top_roles"]:
         pct = role["probability"] * 100.0
@@ -770,7 +791,12 @@ if __name__ == "__main__":
         if "--json" in sys.argv:
             print(json.dumps(bundle, indent=2))
         else:
-            print(f"Binary: {bundle['binary']} | Root: {bundle['root']} | Nodes: {bundle['summary']['node_count']}")
+            conf = bundle["summary"].get("confidence", "unknown").upper()
+            raw_sc = bundle["summary"].get("total_raw_score", 0.0)
+            print(
+                f"Binary: {bundle['binary']} | Root: {bundle['root']} | Nodes: {bundle['summary']['node_count']} "
+                f"| Confidence: {conf} (raw={raw_sc:.2f})"
+            )
             print("Probabilistic Role Inference (Six Degrees):")
             for r in bundle["summary"]["top_roles"]:
                 print(f"  - {r['domain']:26s} {r['probability']*100:5.1f}%  {r['evidence']}")
