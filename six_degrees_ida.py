@@ -116,6 +116,11 @@ API_DOMAIN_OVERRIDES: Dict[str, str] = {
     "inet_pton": "Networking / Protocol",
     "jni_onload": "Engine / Runtime / Bridge",
     "jni_onunload": "Engine / Runtime / Bridge",
+    "deletecriticalsection": "Concurrency / Sync",
+    "initializecriticalsection": "Concurrency / Sync",
+    "initializecriticalsectionandspincount": "Concurrency / Sync",
+    "entercriticalsection": "Concurrency / Sync",
+    "leavecriticalsection": "Concurrency / Sync",
 }
 
 SYNC_TOKENS: Set[str] = {
@@ -247,8 +252,8 @@ def score_landmark_text(text: str, is_api: bool = False) -> Dict[str, float]:
     # Guard against C++ STL containers (std::vector is a dynamic array, not a 3D math vector)
     if "std" in tokens:
         tokens.discard("vector")
-    # Guard against OS file-deletion APIs (DeleteFileW) false-matching Memory 'delete'
-    if tokens & {"file", "volume", "directory", "registry", "key"}:
+    # Guard against OS file/sync deletion APIs (DeleteFileW, DeleteCriticalSection) false-matching Memory 'delete'
+    if tokens & {"file", "volume", "directory", "registry", "key", "criticalsection"}:
         tokens.discard("delete")
 
     # If an API/symbol is clearly a low-level synchronization primitive (e.g.
