@@ -1,4 +1,4 @@
-# Six Degrees IDA — Roadmap & Tracking
+# Six Degrees — Roadmap & Tracking
 
 ## Stage 1 — Single-Function k-Hop Context Extractor (Complete)
 
@@ -9,29 +9,38 @@
 - [x] **Point 3:** Adaptive hop expansion (2 → 3 hops when sparse/weak) + bounded caller (`caller_cap=64`) and instruction (`max_insns=1500`) scans for large binaries (`b8f1373`)
 - [x] **Wrap-up:** Confidence tiers (`high`/`medium`/`low`/`none`), visualizer HTML escaping, and 3-hop ring scaling (`c52a0c1`)
 
-### Stage 1 Leftovers (Revisit Across New Environments)
+## Stage 2 — Reverse Six Degrees (Whole-Binary Landmark Mapping) (Complete)
 
-1. **C++ Symbol Demangling (`ida_name.demangle_name`):**
-   Demangle MSVC (`?...@@...`) and Itanium (`_Z...` on Linux/Android) symbols before display and tokenization so evidence labels are cleaner and easier to read.
-2. **ARM64 ELF (`lib*.so`) Live Verification (Done):**
-   Verified on Android ARM64 `libil2cpp.so` (235,688 functions); added `.plt` 0-hop pass-through, accurate `.plt` IDF xref counting, `JNI_OnLoad`/`JNI_OnUnload` overrides, and Itanium C++ STL (`_ZSt`/`_ZNSt`/`_ZNKSt`) filtering.
-3. **Indirect / Virtual Calls Boundary:**
-   Static `XrefsFrom` does not cross indirect calls (`call [rax+0x28]`, vtable dispatch, function pointers). Consider optional vtable/RTTI heuristics or explicitly flagging high indirect-call density in a function's summary.
-4. **External / Custom Domain Profiles:**
-   Allow loading extra domain keyword packs (e.g., Crypto, Anti-Cheat, Audio, Graphics/D3D/Vulkan) from an external JSON file without editing `six_degrees_ida.py`.
+- [x] **Step 2.1 — Landmark Seed Collector:** Enumerate high-signal imports and exports across the binary with IDF damping and obfuscated-symbol filtering (`9a9e600`)
+- [x] **Step 2.2 — Outward 2-Hop Propagation:** Walk 1–2 hops backwards from seeds to rank unnamed `sub_*` functions per domain (`e9faf9f`)
+- [x] **Step 2.3 — Exportable Subsystem Map:** Export `six_degrees_map_<binary>.json` + IDA output table and `Ctrl+Shift+7` action (`246192d`)
+
+## Stage 3 — Local-First Semantic Synthesis & Pluggable Overlays (Complete)
+
+- [x] **Step 3.1 — Zero-AI Deterministic Suggestions & Escalation Gate:** Local `sd_<domain>_<anchor>_<addr>` naming + `[SixDegrees]` comments at \$0; `needs_ai` escalation only for ambiguous splits, low/none confidence, or rich shared struct offsets (`20b08cf`)
+- [x] **Step 3.2 — Ultra-Compact AI Prompt Pack:** ~350–700 token prompt generator (`--ai-prompt`) with upfront token estimation (`cb8cf74`)
+- [x] **Step 3.3 — Safe, Opt-In IDA Annotation Applier:** Dry-run default, never overwrites user-named functions, idempotent comments (`6f635b0`)
+- [x] **Cross-Platform ELF/ARM64 Patch:** `.plt` 0-hop pass-through, accurate `.plt` IDF xref counts, Itanium C++ STL filter, JNI overrides (`8cb3a28`)
+- [x] **RE Data Hunt Upgrades:** Shared globals (`drefs`) tracking + goal-directed anchor search (`hunt_keyword_neighborhood_from_ida`) (`8d7c1b9`)
+- [x] **Pluggable Symbol/Metadata Overlays:** Read-only in-memory adapter supporting `il2cpp.json`, `script.json`, streaming `il2cpp.cs` / `dump.cs`, and generic JSON maps + app-code priority (`eff5612`, `99971c1`)
+- [x] **Windows Sync Polish:** `CriticalSection` APIs mapped to *Concurrency / Sync* (`f6220ed`)
+
+### Verified Real-World Benchmarks
+1. **Aottg2 (`GameAssembly.dll`)** — 75.7 MB, 193,639 functions, Windows PE x64, encrypted metadata (pure static mode)
+2. **Android APK (`libil2cpp.so`)** — 70.7 MB, 235,688 functions, Android ELF ARM64 + `il2cpp.json` overlay (190k symbols)
+3. **Limbus Company (`GameAssembly.dll`)** — 175.7 MB, 387,942 functions, Unity 6 v39 Windows PE x64 + streaming `il2cpp.cs` overlay (192k symbols)
 
 ---
 
-## Stage 2 — Reverse Six Degrees (Whole-Binary Landmark Mapping)
+## Stage 4 — Ghidra Port & Polish (Next Target)
 
-- [x] **Step 2.1 — Landmark Seed Collector:** Enumerate high-signal imports and exports across the entire binary, score them with IDF damping, and group seeds by domain in <1s.
-- [x] **Step 2.2 — Outward 2-Hop Propagation:** Walk 1–2 hops backwards from collected seeds to score unnamed `sub_*` functions across the binary and rank top candidates per domain.
-- [x] **Step 2.3 — Exportable Subsystem Map:** Export a compact `six_degrees_map.json` summary (plus IDA output table and `Ctrl+Shift+7` action) so analysts can jump directly to high-confidence `sub_*` clusters.
+### Primary Goal: Free & Open-Source Ghidra Support
+- [ ] **Split shared pure-Python core (`six_degrees_core.py`):** Move scoring, IDF damping, tokenizing, local-first naming, AI prompt pack, and pluggable overlay loaders into a disassembler-agnostic core module.
+- [ ] **Build Ghidra backend (`six_degrees_ghidra.py` — PyGhidra / Ghidra 11–12+):** Implement k-hop BFS, Reverse Six Degrees, shared offsets/globals, and keyword hunt using Ghidra's `FunctionManager`, `ReferenceManager`, `SymbolTable`, and `DecompInterface`, emitting the **exact same JSON bundle schema** so `visualizer/index.html` works identically for both IDA and Ghidra users.
 
----
-
-## Stage 3 — Local-First Semantic Synthesis (AI as Last Resort / Speed-Up)
-
-- [x] **Step 3.1 — Zero-AI Deterministic Suggestions & Escalation Gate:** Automatically generate safe local names (`sd_<domain>_<anchor>_<addr>`) and `[SixDegrees]` comments for clear HIGH/MEDIUM `sub_*` functions at \$0 cost; flag `needs_ai` only for ambiguous splits, low/none confidence, or rich shared struct offsets.
-- [x] **Step 3.2 — Ultra-Compact AI Prompt Pack:** Distill escalated functions into ~350–700 token prompts (summary + shared offsets + informative hop-1 neighbors + trimmed root pseudocode) with upfront token-budget estimation (`--ai-prompt`).
-- [x] **Step 3.3 — Safe, Opt-In IDA Annotation Applier:** Apply either zero-AI deterministic or AI-returned names/comments back into IDA (`apply_annotations_to_ida`, `apply_local_map_annotations_in_ida`), dry-run by default, never overwriting user-named functions.
+### Remaining Polish Items (Both IDA & Ghidra)
+- [ ] **IDA Hotkey & Dialogs (`Ctrl+Shift+8`):** Interactive input box for `hunt_keyword_neighborhood_from_ida` + file picker for `load_symbol_overlay`.
+- [ ] **Cold String-Scan Guard:** Default `scan_strings=False` in `hunt_keyword_neighborhood_from_ida` whenever a symbol overlay is loaded (prevents cold `idautils.Strings()` stalls on 150MB+ binaries).
+- [ ] **C++ Symbol Demangling:** Use `ida_name.demangle_name` / Ghidra `DemanglerUtil` for cleaner MSVC and Itanium (`_Z...`) evidence labels.
+- [ ] **External Custom Domain Packs:** Optional JSON domain keyword extensions (Crypto, Audio, Graphics/D3D/Vulkan, etc.) without editing core code.
+- [ ] **Non-Unity Native Test Case:** Validate on a pure C/C++/Rust binary (e.g., open-source game or native library) to confirm zero Unity bias.
