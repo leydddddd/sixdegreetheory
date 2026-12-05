@@ -13,8 +13,8 @@
 
 1. **C++ Symbol Demangling (`ida_name.demangle_name`):**
    Demangle MSVC (`?...@@...`) and Itanium (`_Z...` on Linux/Android) symbols before display and tokenization so evidence labels are cleaner and easier to read.
-2. **ARM64 ELF (`lib*.so`) Live Verification:**
-   Validate ARM64 `#0x...` offset extraction, `.plt` / `.plt.got` thunk resolution, and JNI/Android scoring against a real unpacked Android `libil2cpp.so` (or other NDK `.so`).
+2. **ARM64 ELF (`lib*.so`) Live Verification (Done):**
+   Verified on Android ARM64 `libil2cpp.so` (235,688 functions); added `.plt` 0-hop pass-through, accurate `.plt` IDF xref counting, `JNI_OnLoad`/`JNI_OnUnload` overrides, and Itanium C++ STL (`_ZSt`/`_ZNSt`/`_ZNKSt`) filtering.
 3. **Indirect / Virtual Calls Boundary:**
    Static `XrefsFrom` does not cross indirect calls (`call [rax+0x28]`, vtable dispatch, function pointers). Consider optional vtable/RTTI heuristics or explicitly flagging high indirect-call density in a function's summary.
 4. **External / Custom Domain Profiles:**

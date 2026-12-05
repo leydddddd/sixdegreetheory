@@ -114,6 +114,8 @@ API_DOMAIN_OVERRIDES: Dict[str, str] = {
     "freeaddrinfo": "Networking / Protocol",
     "inet_ntop": "Networking / Protocol",
     "inet_pton": "Networking / Protocol",
+    "jni_onload": "Engine / Runtime / Bridge",
+    "jni_onunload": "Engine / Runtime / Bridge",
 }
 
 SYNC_TOKENS: Set[str] = {
@@ -135,6 +137,7 @@ ARM_OFFSET_REGEX = re.compile(
 CRT_PREFIXES = (
     "__scrt_", "_seh_", "_initterm", "_guard_", "__security_",
     "__cxa_", "_unwind_", "__stack_chk", "__aeabi_", "unknown_libname",
+    "_znst", "_znkst", "_zst",
 )
 CRT_EXACT = {
     "_c_exit", "_cexit", "_exit", "exit", "atexit", "_onexit",
@@ -232,11 +235,10 @@ def score_landmark_text(text: str, is_api: bool = False) -> Dict[str, float]:
     if not text:
         return {}
     clean_low = text.strip().lower()
-    if is_api:
-        if clean_low in GENERIC_OS_APIS:
-            return {}
-        if clean_low in API_DOMAIN_OVERRIDES:
-            return {API_DOMAIN_OVERRIDES[clean_low]: 1.0}
+    if clean_low in API_DOMAIN_OVERRIDES:
+        return {API_DOMAIN_OVERRIDES[clean_low]: 1.0}
+    if is_api and clean_low in GENERIC_OS_APIS:
+        return {}
 
     tokens = tokenize_landmark(text)
     if not tokens:
@@ -348,9 +350,11 @@ def _clean_anchor_label(evidence_item: str) -> str:
     # Strip leading kind tag ('api:', 'sym:', 'str:') and trailing '(hop ...)'
     s = re.sub(r"^(?:api|sym|str):", "", evidence_item.strip())
     s = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip().strip('"').strip("'")
-    # Strip MSVC mangling prefix/suffix (?FuncName@Namespace@@...)
+    # Strip MSVC mangling prefix/suffix (?FuncName@Namespace@@...) and ELF symbol versions (connect@@LIBC)
     if s.startswith("?"):
         s = s[1:].split("@@")[0].split("@")[0]
+    elif "@@" in s:
+        s = s.split("@@")[0]
     # Keep safe identifier characters, max 24 chars
     s = re.sub(r"[^A-Za-z0-9_]+", "_", s).strip("_")
     return (s[:24] or "logic")
@@ -849,6 +853,22 @@ def extract_khop_from_ida(
 # ---------------------------------------------------------------------------
 # Stage 2 (Step 2.1): Whole-Binary Landmark Seed Collector
 # ---------------------------------------------------------------------------
+def _ida_resolve_plt_seed_ea(ea: int) -> int:
+    """
+    On ELF binaries, enum_import_names returns the `extern` (SEG_XTRN) address,
+    which is only referenced by the `.plt` thunk. Resolving to the `.plt` stub
+    gives accurate caller xref counts (IDF) and full 2-hop propagation reach.
+    """
+    seg = ida_segment.getseg(ea)
+    if not seg or seg.type != ida_segment.SEG_XTRN:
+        return ea
+    for xr in idautils.XrefsTo(ea, 0):
+        fn = ida_funcs.get_func(xr.frm)
+        if fn and (_ida_is_import(fn.start_ea) or (fn.flags & ida_funcs.FUNC_THUNK)):
+            return fn.start_ea
+    return ea
+
+
 def collect_landmark_seeds_from_ida(
     min_weight: float = 0.12,
     max_seeds_per_domain: int = 40,
@@ -866,7 +886,10 @@ def collect_landmark_seeds_from_ida(
     total_exports = 0
 
     def _consider_symbol(ea: int, raw_name: str, module: str, kind: str) -> None:
-        if not raw_name or ea == ida_idaapi.BADADDR or ea in seen_ea:
+        if not raw_name or ea == ida_idaapi.BADADDR:
+            return
+        resolved_ea = _ida_resolve_plt_seed_ea(ea) if kind == "import" else ea
+        if resolved_ea in seen_ea:
             return
         clean = _ida_clean_import_name(raw_name)
         if not clean or is_crt_boilerplate(clean) or looks_obfuscated_symbol(clean):
@@ -875,9 +898,9 @@ def collect_landmark_seeds_from_ida(
         if not hits:
             return
 
-        # Count incoming xrefs; skip unused symbols (0 callers)
+        # Count incoming xrefs on resolved address (`.plt` on ELF, IAT on PE); skip unused
         xref_cnt = 0
-        for _ in idautils.XrefsTo(ea, 0):
+        for _ in idautils.XrefsTo(resolved_ea, 0):
             xref_cnt += 1
             if xref_cnt >= 512:
                 break
@@ -892,8 +915,8 @@ def collect_landmark_seeds_from_ida(
             if weight < min_weight:
                 continue
             seeds_by_domain[dom].append({
-                "ea": f"0x{ea:X}",
-                "ea_int": ea,
+                "ea": f"0x{resolved_ea:X}",
+                "ea_int": resolved_ea,
                 "name": clean,
                 "module": module,
                 "kind": kind,
@@ -902,7 +925,7 @@ def collect_landmark_seeds_from_ida(
             })
             added = True
         if added:
-            seen_ea.add(ea)
+            seen_ea.add(resolved_ea)
 
     # 1. Enumerate PE/ELF/Mach-O import tables
     nimps = ida_nalt.get_import_module_qty()
@@ -1007,6 +1030,15 @@ def propagate_landmarks_from_ida(
                 score_add = base_w * (hop_decay ** next_dist) * 1.8
 
                 for c_ea in callers:
+                    c_fn = ida_funcs.get_func(c_ea)
+                    # Treat .plt / jump thunks as 0-hop pass-throughs so ELF binaries keep full reach
+                    is_thunk = bool(c_fn and (_ida_is_import(c_ea) or (c_fn.flags & ida_funcs.FUNC_THUNK)))
+                    if is_thunk:
+                        if c_ea not in visited_for_seed:
+                            visited_for_seed.add(c_ea)
+                            frontier.append((c_ea, dist, via_label))
+                        continue
+
                     key = (c_ea, dom, seed_name)
                     ev = f"{seed_name} ({next_dist}-hop)" if dist == 0 else f"{seed_name} ({next_dist}-hop via {via_label})"
                     prev = best_contrib.get(key)
