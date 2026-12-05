@@ -299,6 +299,7 @@ def build_context_bundle(
     edges: List[Dict[str, Any]],
     max_hops: int,
     binary_name: str = "unknown",
+    effective_hops: int | None = None,
 ) -> Dict[str, Any]:
     """Assemble the compact, token-efficient Six-Degrees JSON bundle."""
     roles = compute_probabilistic_roles(nodes)
@@ -307,11 +308,14 @@ def build_context_bundle(
         for off in info.get("offsets", []):
             all_offsets[off].append(f"{info.get('name', nid)} (hop {info.get('hop', 0)})")
 
+    eff_hops = effective_hops if effective_hops is not None else max_hops
     return {
         "schema": "six-degrees-ida/v1",
         "binary": binary_name,
         "root": root_id,
         "max_hops": max_hops,
+        "effective_hops": eff_hops,
+        "adaptive_expanded": eff_hops > max_hops,
         "summary": {
             "node_count": len(nodes),
             "edge_count": len(edges),
@@ -442,7 +446,12 @@ def _ida_read_string_literal(ea: int) -> str | None:
     return None
 
 
-def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) -> Dict[str, Any]:
+def _ida_extract_function_facts(
+    func_ea: int,
+    include_pseudocode: bool = False,
+    caller_cap: int = 64,
+    max_insns: int = 1500,
+) -> Dict[str, Any]:
     """Extract strings, imports, struct offsets, and optional pseudocode from a function."""
     func = ida_funcs.get_func(func_ea)
     name = ida_name.get_ea_name(func_ea) or f"sub_{func_ea:X}"
@@ -461,15 +470,19 @@ def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) 
             import_xrefs[imp_name] = _ida_count_xrefs_capped(imp_ea)
 
     if func:
-        # Walk callers (incoming code xrefs to function start)
+        # Walk callers (bounded so 40k-caller hubs in large binaries never stall)
         for xref in idautils.XrefsTo(func.start_ea, 0):
             if xref.iscode:
                 caller_fn = ida_funcs.get_func(xref.frm)
                 if caller_fn and caller_fn.start_ea != func.start_ea:
                     callers.add(caller_fn.start_ea)
+                    if len(callers) > caller_cap:
+                        break
 
-        # Walk items inside function for callees, strings, imports, and displacement offsets
-        for head in idautils.FuncItems(func.start_ea):
+        # Walk items inside function (bounded so giant generated functions stay fast)
+        for idx, head in enumerate(idautils.FuncItems(func.start_ea)):
+            if idx >= max_insns:
+                break
             disasm = idc.GetDisasm(head) or ""
             offsets.update(extract_offsets_from_disasm(disasm))
 
@@ -527,8 +540,13 @@ def extract_khop_from_ida(
     max_nodes: int = 35,
     max_hub_callers: int = 60,
     skip_crt: bool = True,
+    adaptive_max_hops: int = 3,
 ) -> Dict[str, Any]:
-    """BFS up to max_hops around root_ea inside IDA Pro."""
+    """
+    BFS up to max_hops around root_ea inside IDA Pro.
+    If no domain landmarks are found within max_hops and the node budget has room,
+    adaptively expands up to adaptive_max_hops to reach the nearest landmark.
+    """
     func = ida_funcs.get_func(root_ea)
     if not func:
         raise ValueError(f"No function found at cursor 0x{root_ea:X}")
@@ -538,62 +556,86 @@ def extract_khop_from_ida(
     edges: List[Dict[str, Any]] = []
     seen_edges: Set[Tuple[int, int, str]] = set()
     queue: deque[Tuple[int, int]] = deque([(start_ea, 0)])
+    frontier: List[Tuple[int, int]] = []
 
-    while queue and len(visited) < max_nodes:
-        cur_ea, hop = queue.popleft()
-        if cur_ea in visited:
-            continue
+    def _run_bfs(limit_hops: int) -> None:
+        while queue and len(visited) < max_nodes:
+            cur_ea, hop = queue.popleft()
+            if cur_ea in visited:
+                continue
 
-        cur_name = ida_name.get_ea_name(cur_ea) or f"sub_{cur_ea:X}"
-        if hop > 0 and skip_crt and is_crt_boilerplate(cur_name):
-            continue
+            cur_name = ida_name.get_ea_name(cur_ea) or f"sub_{cur_ea:X}"
+            if hop > 0 and skip_crt and is_crt_boilerplate(cur_name):
+                continue
 
-        facts = _ida_extract_function_facts(cur_ea, include_pseudocode=(hop == 0))
-        facts["hop"] = hop
-        visited[cur_ea] = facts
+            facts = _ida_extract_function_facts(cur_ea, include_pseudocode=(hop == 0))
+            facts["hop"] = hop
+            visited[cur_ea] = facts
 
-        if hop < max_hops:
-            for c_ea in facts["callees"]:
-                c_name = ida_name.get_ea_name(c_ea) or f"sub_{c_ea:X}"
-                if skip_crt and is_crt_boilerplate(c_name):
-                    continue
-                if (cur_ea, c_ea, "calls") not in seen_edges:
-                    seen_edges.add((cur_ea, c_ea, "calls"))
-                    edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{c_ea:X}", "type": "calls"})
-                if c_ea not in visited:
-                    queue.append((c_ea, hop + 1))
-
-            # Avoid letting high-fan-in utility hubs (e.g. allocators/loggers) flood the graph
-            if hop == 0 or len(facts["callers"]) <= max_hub_callers:
-                for p_ea in facts["callers"]:
-                    p_name = ida_name.get_ea_name(p_ea) or f"sub_{p_ea:X}"
-                    if skip_crt and is_crt_boilerplate(p_name):
+            target_list = queue if hop < limit_hops else frontier
+            if hop < max(limit_hops, adaptive_max_hops):
+                for c_ea in facts["callees"]:
+                    c_name = ida_name.get_ea_name(c_ea) or f"sub_{c_ea:X}"
+                    if skip_crt and is_crt_boilerplate(c_name):
                         continue
-                    if (p_ea, cur_ea, "calls") not in seen_edges:
-                        seen_edges.add((p_ea, cur_ea, "calls"))
-                        edges.append({"from": f"0x{p_ea:X}", "to": f"0x{cur_ea:X}", "type": "calls"})
-                    if p_ea not in visited:
-                        queue.append((p_ea, hop + 1))
+                    if (cur_ea, c_ea, "calls") not in seen_edges:
+                        seen_edges.add((cur_ea, c_ea, "calls"))
+                        edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{c_ea:X}", "type": "calls"})
+                    if c_ea not in visited:
+                        target_list.append((c_ea, hop + 1))
+
+                # Avoid letting high-fan-in utility hubs (e.g. allocators/loggers) flood the graph
+                if hop == 0 or len(facts["callers"]) <= max_hub_callers:
+                    for p_ea in facts["callers"]:
+                        p_name = ida_name.get_ea_name(p_ea) or f"sub_{p_ea:X}"
+                        if skip_crt and is_crt_boilerplate(p_name):
+                            continue
+                        if (p_ea, cur_ea, "calls") not in seen_edges:
+                            seen_edges.add((p_ea, cur_ea, "calls"))
+                            edges.append({"from": f"0x{p_ea:X}", "to": f"0x{cur_ea:X}", "type": "calls"})
+                        if p_ea not in visited:
+                            target_list.append((p_ea, hop + 1))
+
+    def _build_nodes_map() -> Dict[str, Dict[str, Any]]:
+        return {
+            f["id"]: {
+                "id": f["id"],
+                "name": f["name"],
+                "hop": f["hop"],
+                "strings": f["strings"],
+                "imports": f["imports"],
+                "import_xrefs": f.get("import_xrefs", {}),
+                "offsets": f["offsets"],
+                "pseudocode": f["pseudocode"],
+            }
+            for f in visited.values()
+        }
+
+    effective_hops = max_hops
+    _run_bfs(max_hops)
+
+    # Adaptive expansion: if 2 hops yielded zero domain landmarks and budget remains, stretch to 3 hops
+    if adaptive_max_hops > max_hops and frontier and len(visited) < max_nodes:
+        prelim_roles = compute_probabilistic_roles(_build_nodes_map())
+        if prelim_roles and prelim_roles[0]["domain"] == "Unknown / Pure Logic":
+            queue.extend(frontier)
+            frontier.clear()
+            effective_hops = adaptive_max_hops
+            _run_bfs(adaptive_max_hops)
 
     # Keep only edges where both endpoints were visited
     valid_ids = {f"0x{ea:X}" for ea in visited}
     clean_edges = [e for e in edges if e["from"] in valid_ids and e["to"] in valid_ids]
 
-    nodes_map = {}
-    for ea, f in visited.items():
-        nodes_map[f["id"]] = {
-            "id": f["id"],
-            "name": f["name"],
-            "hop": f["hop"],
-            "strings": f["strings"],
-            "imports": f["imports"],
-            "import_xrefs": f.get("import_xrefs", {}),
-            "offsets": f["offsets"],
-            "pseudocode": f["pseudocode"],
-        }
-
     bin_name = ida_nalt.get_root_filename() or "binary"
-    return build_context_bundle(f"0x{start_ea:X}", nodes_map, clean_edges, max_hops, bin_name)
+    return build_context_bundle(
+        f"0x{start_ea:X}",
+        _build_nodes_map(),
+        clean_edges,
+        max_hops,
+        bin_name,
+        effective_hops=effective_hops,
+    )
 
 
 def run_in_ida(max_hops: int = 2) -> None:
@@ -612,8 +654,10 @@ def run_in_ida(max_hops: int = 2) -> None:
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(bundle, fh, indent=2)
 
+    eff_hops = bundle.get("effective_hops", max_hops)
+    hop_label = f"{eff_hops} (adaptive)" if bundle.get("adaptive_expanded") else str(eff_hops)
     ida_kernwin.msg("\n================ SIX DEGREES CONTEXT ================\n")
-    ida_kernwin.msg(f"Root: {root_name} ({bundle['root']}) | Nodes: {bundle['summary']['node_count']} | Hops: {max_hops}\n")
+    ida_kernwin.msg(f"Root: {root_name} ({bundle['root']}) | Nodes: {bundle['summary']['node_count']} | Hops: {hop_label}\n")
     ida_kernwin.msg("Probabilistic Role Inference:\n")
     for role in bundle["summary"]["top_roles"]:
         pct = role["probability"] * 100.0
