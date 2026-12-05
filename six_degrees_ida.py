@@ -1201,6 +1201,114 @@ def run_map_in_ida(
     return out_path
 
 
+# ---------------------------------------------------------------------------
+# Stage 3 (Step 3.3): Safe, Opt-In IDA Annotation Applier (Local or AI)
+# ---------------------------------------------------------------------------
+def apply_annotations_to_ida(
+    annotations: List[Dict[str, Any]],
+    dry_run: bool = True,
+    rename_unnamed: bool = True,
+    set_comments: bool = True,
+) -> Dict[str, Any]:
+    """
+    Safely apply deterministic (Stage 3.1) or AI-returned (Stage 3.2) function
+    names and repeatable comments back into IDA Pro.
+
+    Guardrails:
+      - dry_run=True by default (preview planned changes without mutating IDB).
+      - Never overwrites user-named functions (only renames sub_/FUN_/loc_).
+      - Idempotent comments (skips if '[SixDegrees]' is already present).
+    """
+    planned: List[Dict[str, Any]] = []
+    applied_renames = 0
+    applied_comments = 0
+    skipped = 0
+
+    for item in annotations:
+        raw_ea = item.get("id") or item.get("ea")
+        if raw_ea is None:
+            skipped += 1
+            continue
+        ea = int(raw_ea, 16) if isinstance(raw_ea, str) else int(raw_ea)
+        func = ida_funcs.get_func(ea)
+        if not func:
+            skipped += 1
+            continue
+        start_ea = func.start_ea
+        cur_name = ida_name.get_ea_name(start_ea) or f"sub_{start_ea:X}"
+
+        entry: Dict[str, Any] = {"ea": f"0x{start_ea:X}", "current_name": cur_name, "actions": []}
+
+        # 1. Optional rename (unnamed functions only)
+        sug_name = item.get("suggested_name")
+        if rename_unnamed and sug_name and cur_name.startswith(("sub_", "FUN_", "loc_")):
+            safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", str(sug_name)).strip("_")
+            if safe_name and safe_name[0].isdigit():
+                safe_name = "sd_" + safe_name
+            if safe_name and safe_name != cur_name:
+                if dry_run:
+                    entry["actions"].append(f"rename -> {safe_name}")
+                else:
+                    if ida_name.set_name(start_ea, safe_name, ida_name.SN_NOWARN):
+                        applied_renames += 1
+                        entry["actions"].append(f"renamed -> {safe_name}")
+                    else:
+                        entry["actions"].append(f"rename_skipped_collision({safe_name})")
+
+        # 2. Optional repeatable function comment (idempotent)
+        cmt = item.get("comment") or item.get("summary_comment")
+        struct_fields = item.get("struct_fields")
+        if struct_fields and isinstance(struct_fields, dict):
+            fields_txt = ", ".join(f"+{k}={v}" for k, v in list(struct_fields.items())[:6])
+            cmt = f"{cmt} | fields: {fields_txt}" if cmt else f"[SixDegrees] fields: {fields_txt}"
+
+        if set_comments and cmt:
+            if not cmt.startswith("[SixDegrees]"):
+                cmt = f"[SixDegrees] {cmt}"
+            existing = ida_funcs.get_func_cmt(func, True) or ""
+            if "[SixDegrees]" not in existing:
+                new_cmt = f"{existing}\n{cmt}".strip() if existing else cmt
+                if dry_run:
+                    entry["actions"].append(f"comment -> {cmt}")
+                else:
+                    if ida_funcs.set_func_cmt(func, new_cmt, True):
+                        applied_comments += 1
+                        entry["actions"].append(f"commented -> {cmt}")
+
+        if entry["actions"]:
+            planned.append(entry)
+        else:
+            skipped += 1
+
+    return {
+        "dry_run": dry_run,
+        "planned_or_applied_count": len(planned),
+        "applied_renames": applied_renames,
+        "applied_comments": applied_comments,
+        "skipped": skipped,
+        "items": planned,
+    }
+
+
+def apply_local_map_annotations_in_ida(
+    min_confidence: str = "high",
+    dry_run: bool = True,
+    max_hops: int = 2,
+) -> Dict[str, Any]:
+    """
+    Zero-AI batch helper: run Reverse Six Degrees and preview (dry_run=True) or
+    apply (dry_run=False) deterministic names & comments for high-confidence sub_* functions.
+    """
+    allowed = {"high"} if min_confidence == "high" else {"high", "medium"}
+    map_bundle = propagate_landmarks_from_ida(max_hops=max_hops, top_per_domain=30, unnamed_only=True)
+    candidates: List[Dict[str, Any]] = []
+    for items in map_bundle["top_by_domain"].values():
+        for fn in items:
+            if fn.get("confidence") in allowed and fn.get("solved_locally"):
+                candidates.append(fn)
+    return apply_annotations_to_ida(candidates, dry_run=dry_run)
+
+
 if IN_IDA:
     class _SixDegreesMapAction(ida_kernwin.action_handler_t):
         def activate(self, ctx):

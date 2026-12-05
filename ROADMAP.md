@@ -30,6 +30,8 @@
 
 ---
 
-## Stage 3 — AI-Assisted Semantic Synthesis
+## Stage 3 — Local-First Semantic Synthesis (AI as Last Resort / Speed-Up)
 
-- [ ] Combine compact k-hop bundles + selective pseudocode (root + top hop-1 landmark) to propose function names, struct field types, and IDA comments via MCP.
+- [x] **Step 3.1 — Zero-AI Deterministic Suggestions & Escalation Gate:** Automatically generate safe local names (`sd_<domain>_<anchor>_<addr>`) and `[SixDegrees]` comments for clear HIGH/MEDIUM `sub_*` functions at \$0 cost; flag `needs_ai` only for ambiguous splits, low/none confidence, or rich shared struct offsets.
+- [x] **Step 3.2 — Ultra-Compact AI Prompt Pack:** Distill escalated functions into ~350–700 token prompts (summary + shared offsets + informative hop-1 neighbors + trimmed root pseudocode) with upfront token-budget estimation (`--ai-prompt`).
+- [x] **Step 3.3 — Safe, Opt-In IDA Annotation Applier:** Apply either zero-AI deterministic or AI-returned names/comments back into IDA (`apply_annotations_to_ida`, `apply_local_map_annotations_in_ida`), dry-run by default, never overwriting user-named functions.
