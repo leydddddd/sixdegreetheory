@@ -782,6 +782,137 @@ def collect_landmark_seeds_from_ida(
     }
 
 
+# ---------------------------------------------------------------------------
+# Stage 2 (Step 2.2): Reverse Six Degrees — Outward 2-Hop Propagation
+# ---------------------------------------------------------------------------
+def propagate_landmarks_from_ida(
+    max_hops: int = 2,
+    hop_decay: float = 0.5,
+    caller_cap: int = 64,
+    max_hub_callers: int = 60,
+    top_per_domain: int = 15,
+    unnamed_only: bool = True,
+) -> Dict[str, Any]:
+    """
+    Reverse Six Degrees: starting from high-signal binary landmarks (Step 2.1),
+    walk 1..max_hops backwards along callers to score and rank unnamed functions
+    across the entire binary by behavioral domain.
+    """
+    seed_report = collect_landmark_seeds_from_ida()
+    # Best contribution per (func_ea, domain, seed_name) to avoid diamond double-counting
+    best_contrib: Dict[Tuple[int, str, str], Tuple[float, str]] = {}
+
+    def _get_callers_bounded(ea: int, limit: int) -> List[int]:
+        callers: List[int] = []
+        seen_c: Set[int] = set()
+        for xr in idautils.XrefsTo(ea, 0):
+            fn = ida_funcs.get_func(xr.frm)
+            if not fn or fn.start_ea == ea or fn.start_ea in seen_c:
+                continue
+            fname = ida_name.get_ea_name(fn.start_ea) or f"sub_{fn.start_ea:X}"
+            if is_crt_boilerplate(fname):
+                continue
+            seen_c.add(fn.start_ea)
+            callers.append(fn.start_ea)
+            if len(callers) > limit:
+                break
+        return callers
+
+    for dom, seeds in seed_report["seeds_by_domain"].items():
+        for seed in seeds:
+            seed_ea = int(seed["ea"], 16)
+            seed_name = seed["name"]
+            base_w = float(seed["weight"])
+
+            # BFS backwards from the seed up to max_hops
+            frontier: List[Tuple[int, int, str]] = [(seed_ea, 0, seed_name)]
+            visited_for_seed: Set[int] = {seed_ea}
+
+            while frontier:
+                cur_ea, dist, via_label = frontier.pop(0)
+                if dist >= max_hops:
+                    continue
+
+                callers = _get_callers_bounded(cur_ea, caller_cap)
+                # Skip expanding callers of massive utility hubs past hop 1
+                if dist > 0 and len(callers) > max_hub_callers:
+                    continue
+
+                next_dist = dist + 1
+                score_add = base_w * (hop_decay ** next_dist) * 1.8
+
+                for c_ea in callers:
+                    key = (c_ea, dom, seed_name)
+                    ev = f"{seed_name} ({next_dist}-hop)" if dist == 0 else f"{seed_name} ({next_dist}-hop via {via_label})"
+                    prev = best_contrib.get(key)
+                    if prev is None or score_add > prev[0]:
+                        best_contrib[key] = (score_add, ev)
+
+                    if c_ea not in visited_for_seed and next_dist < max_hops:
+                        visited_for_seed.add(c_ea)
+                        c_name = ida_name.get_ea_name(c_ea) or f"sub_{c_ea:X}"
+                        frontier.append((c_ea, next_dist, c_name))
+
+    # Aggregate per-function domain scores
+    func_dom_scores: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    func_dom_ev: Dict[int, Dict[str, List[str]]] = defaultdict(lambda: defaultdict(list))
+    for (func_ea, dom, _seed_name), (val, ev) in best_contrib.items():
+        func_dom_scores[func_ea][dom] += val
+        func_dom_ev[func_ea][dom].append(ev)
+
+    # Rank candidate functions per primary domain
+    candidates_by_domain: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    segment_counts: Dict[str, int] = defaultdict(int)
+
+    for func_ea, dom_map in func_dom_scores.items():
+        name = ida_name.get_ea_name(func_ea) or f"sub_{func_ea:X}"
+        is_unnamed = name.startswith(("sub_", "FUN_", "loc_"))
+        if unnamed_only and not is_unnamed:
+            continue
+
+        total_raw = sum(dom_map.values())
+        if total_raw <= 0:
+            continue
+
+        top_dom, top_sc = max(dom_map.items(), key=lambda kv: kv[1])
+        prob = round(top_sc / total_raw, 4)
+        conf = classify_confidence(total_raw)
+        seg = ida_segment.getseg(func_ea)
+        seg_name = ida_segment.get_segm_name(seg) if seg else "unknown"
+        segment_counts[seg_name] += 1
+
+        candidates_by_domain[top_dom].append({
+            "id": f"0x{func_ea:X}",
+            "name": name,
+            "segment": seg_name,
+            "primary_domain": top_dom,
+            "probability": prob,
+            "raw_score": round(top_sc, 3),
+            "total_raw_score": round(total_raw, 3),
+            "confidence": conf,
+            "evidence": sorted(set(func_dom_ev[func_ea][top_dom]))[:5],
+        })
+
+    ranked_map: Dict[str, List[Dict[str, Any]]] = {}
+    for dom, items in sorted(candidates_by_domain.items(), key=lambda kv: len(kv[1]), reverse=True):
+        items.sort(key=lambda x: (-x["raw_score"], -x["probability"], x["name"]))
+        ranked_map[dom] = items[:top_per_domain]
+
+    return {
+        "schema": "six-degrees-ida-map/v1",
+        "binary": seed_report["binary"],
+        "max_hops": max_hops,
+        "unnamed_only": unnamed_only,
+        "summary": {
+            "seeds_used": seed_report["total_seeds"],
+            "mapped_functions_total": len(func_dom_scores),
+            "segment_breakdown": dict(sorted(segment_counts.items(), key=lambda kv: kv[1], reverse=True)),
+            "domain_candidate_counts": {dom: len(items) for dom, items in candidates_by_domain.items()},
+        },
+        "top_by_domain": ranked_map,
+    }
+
+
 def run_in_ida(max_hops: int = 2) -> None:
     ea = idc.get_screen_ea()
     try:

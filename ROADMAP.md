@@ -25,7 +25,7 @@
 ## Stage 2 — Reverse Six Degrees (Whole-Binary Landmark Mapping)
 
 - [x] **Step 2.1 — Landmark Seed Collector:** Enumerate high-signal imports and exports across the entire binary, score them with IDF damping, and group seeds by domain in <1s.
-- [ ] **Step 2.2 — Outward 2-Hop Propagation:** Walk 1–2 hops backwards from collected seeds to score unnamed `sub_*` functions across the binary and rank top candidates per domain.
+- [x] **Step 2.2 — Outward 2-Hop Propagation:** Walk 1–2 hops backwards from collected seeds to score unnamed `sub_*` functions across the binary and rank top candidates per domain.
 - [ ] **Step 2.3 — Exportable Subsystem Map:** Export a compact `six_degrees_map.json` summary (plus IDA output table) so analysts can jump directly to high-confidence `sub_*` clusters.
 
 ---
