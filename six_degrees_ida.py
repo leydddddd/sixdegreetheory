@@ -184,6 +184,15 @@ def extract_offsets_from_disasm(disasm: str) -> Set[str]:
     return found
 
 
+def is_plausible_string(text: str) -> bool:
+    """Filter out binary garbage accidentally decoded as UTF-16/UTF-8 strings."""
+    if not text or len(text) < 3:
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() and ord(ch) < 0x10000)
+    alnum = sum(1 for ch in text if ch.isalnum())
+    return alnum >= 2 and (printable / len(text)) >= 0.85
+
+
 def score_landmark_text(text: str, is_api: bool = False) -> Dict[str, float]:
     """Return raw domain matches for a single landmark string or symbol name."""
     if not text:
@@ -198,6 +207,10 @@ def score_landmark_text(text: str, is_api: bool = False) -> Dict[str, float]:
     tokens = tokenize_landmark(text)
     if not tokens:
         return {}
+
+    # Guard against C++ STL containers (std::vector is a dynamic array, not a 3D math vector)
+    if "std" in tokens:
+        tokens.discard("vector")
 
     # If an API/symbol is clearly a low-level synchronization primitive (e.g.
     # Baselib_SystemFutex_Wait@il2cpp_baselib), score it only as Concurrency/Sync
@@ -380,6 +393,55 @@ def _ida_count_xrefs_capped(ea: int, cap: int = 512) -> int:
     return max(1, count)
 
 
+def _ida_read_string_literal(ea: int) -> str | None:
+    """
+    Read an ASCII/UTF-8 or UTF-16 (wide) string literal at `ea`.
+    Respects IDA's detected string type first, then falls back to C / UTF-16.
+    """
+    def _decode(raw: bytes, encoding: str) -> str | None:
+        if not raw:
+            return None
+        try:
+            text = raw.decode(encoding, errors="ignore").strip("\x00 \t\r\n")
+            if is_plausible_string(text):
+                return text[:80]
+        except Exception:
+            pass
+        return None
+
+    str_type = idc.get_str_type(ea)
+    if str_type is not None and str_type >= 0:
+        raw = idc.get_strlit_contents(ea, -1, str_type)
+        if raw:
+            base_type = str_type & 0xFF
+            if base_type in (
+                getattr(ida_nalt, "STRTYPE_C_16", 1),
+                getattr(ida_nalt, "STRTYPE_LEN2_16", 4),
+                getattr(ida_nalt, "STRTYPE_LEN4_16", 7),
+            ):
+                decoded = _decode(raw, "utf-16-le")
+                if decoded:
+                    return decoded
+            decoded = _decode(raw, "utf-8")
+            if decoded:
+                return decoded
+
+    # Fallback: try C (UTF-8) then UTF-16LE
+    raw_c = idc.get_strlit_contents(ea, -1, ida_nalt.STRTYPE_C)
+    if raw_c:
+        decoded = _decode(raw_c, "utf-8")
+        if decoded:
+            return decoded
+
+    raw_w = idc.get_strlit_contents(ea, -1, ida_nalt.STRTYPE_C_16)
+    if raw_w:
+        decoded = _decode(raw_w, "utf-16-le")
+        if decoded:
+            return decoded
+
+    return None
+
+
 def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) -> Dict[str, Any]:
     """Extract strings, imports, struct offsets, and optional pseudocode from a function."""
     func = ida_funcs.get_func(func_ea)
@@ -430,15 +492,10 @@ def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) 
                         imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
                         _record_import(imp_name, target)
                         continue
-                    # Check for ASCII/UTF-8 string literal
-                    raw_str = idc.get_strlit_contents(target, -1, ida_nalt.STRTYPE_C)
-                    if raw_str:
-                        try:
-                            decoded = raw_str.decode("utf-8", errors="ignore").strip()
-                            if len(decoded) >= 3:
-                                strings.append(decoded[:80])
-                        except Exception:
-                            pass
+                    # Check for ASCII/UTF-8 or UTF-16 wide string literal
+                    decoded = _ida_read_string_literal(target)
+                    if decoded:
+                        strings.append(decoded)
 
     pseudocode = None
     if include_pseudocode and func and ida_hexrays.init_hexrays_plugin():
