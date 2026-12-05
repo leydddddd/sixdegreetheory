@@ -951,22 +951,93 @@ def run_in_ida(max_hops: int = 2) -> None:
     ida_kernwin.msg("=====================================================\n")
 
 
+def run_map_in_ida(
+    max_hops: int = 2,
+    top_per_domain: int = 15,
+    unnamed_only: bool = True,
+) -> str | None:
+    """Run Reverse Six Degrees across the entire binary, print a summary table, and export JSON."""
+    try:
+        map_bundle = propagate_landmarks_from_ida(
+            max_hops=max_hops,
+            top_per_domain=top_per_domain,
+            unnamed_only=unnamed_only,
+        )
+    except Exception as exc:
+        ida_kernwin.msg(f"[SixDegrees Map] Error: {exc}\n")
+        return None
+
+    out_dir = os.path.dirname(ida_nalt.get_input_file_path() or os.getcwd())
+    safe_bin = re.sub(r"[^A-Za-z0-9_.-]+", "_", map_bundle["binary"])
+    out_path = os.path.join(out_dir, f"six_degrees_map_{safe_bin}.json")
+
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(map_bundle, fh, indent=2)
+
+    s = map_bundle["summary"]
+    segs = ", ".join(f"{k}:{v}" for k, v in s["segment_breakdown"].items())
+    ida_kernwin.msg("\n============ SIX DEGREES WHOLE-BINARY MAP ============\n")
+    ida_kernwin.msg(
+        f"Binary: {map_bundle['binary']} | Seeds: {s['seeds_used']} "
+        f"| Mapped: {s['mapped_functions_total']} | Segments: [{segs}]\n"
+    )
+    for dom, items in map_bundle["top_by_domain"].items():
+        total_dom = s["domain_candidate_counts"].get(dom, len(items))
+        ida_kernwin.msg(f"\n[{dom}] ({total_dom} unnamed candidates)\n")
+        for fn in items[:5]:
+            pct = fn["probability"] * 100.0
+            conf = fn["confidence"].upper()
+            ev = ", ".join(fn["evidence"][:2])
+            ida_kernwin.msg(
+                f"  {fn['name']:18s} ({fn['segment']:8s}) {pct:5.1f}% [{conf:6s}]  {ev}\n"
+            )
+    ida_kernwin.msg(f"\nExported whole-binary subsystem map -> {out_path}\n")
+    ida_kernwin.msg("======================================================\n")
+    return out_path
+
+
 if IN_IDA:
+    class _SixDegreesMapAction(ida_kernwin.action_handler_t):
+        def activate(self, ctx):
+            run_map_in_ida(max_hops=2)
+            return 1
+
+        def update(self, ctx):
+            return ida_kernwin.AST_ENABLE_ALWAYS
+
     class SixDegreesPlugin(ida_idaapi.plugin_t):
         flags = ida_idaapi.PLUGIN_KEEP
         comment = "k-Hop Landmark & Probabilistic Context Extractor"
-        help = "Extracts a compact k-hop subgraph and probabilistic role scores around the current function."
+        help = "Extracts a compact k-hop subgraph (Ctrl+Shift+6) or whole-binary subsystem map (Ctrl+Shift+7)."
         wanted_name = "Six Degrees Context"
         wanted_hotkey = "Ctrl-Shift-6"
+        _MAP_ACTION = "six_degrees:whole_binary_map"
 
         def init(self):
+            try:
+                desc = ida_kernwin.action_desc_t(
+                    self._MAP_ACTION,
+                    "Six Degrees: Whole-Binary Subsystem Map",
+                    _SixDegreesMapAction(),
+                    "Ctrl-Shift-7",
+                    "Run Reverse Six Degrees across all imports/exports to map unnamed sub_* functions by domain",
+                )
+                ida_kernwin.register_action(desc)
+                ida_kernwin.attach_action_to_menu(
+                    "Edit/Plugins/", self._MAP_ACTION, ida_kernwin.SETMENU_APP
+                )
+            except Exception:
+                pass
             return ida_idaapi.PLUGIN_OK
 
         def run(self, arg):
             run_in_ida(max_hops=2)
 
         def term(self):
-            pass
+            try:
+                ida_kernwin.unregister_action(self._MAP_ACTION)
+            except Exception:
+                pass
 
     def PLUGIN_ENTRY():
         return SixDegreesPlugin()
