@@ -1,4 +1,10 @@
-# Six Degrees IDA
+<div align="center">
+
+### Six Degrees Separation of IDA
+
+</div>
+
+---
 
 A lightweight **IDAPython plugin + interactive k-hop spider-web visualizer** that applies the **"Six Degrees of Separation"** principle to reverse engineering and AI-assisted program comprehension.
 
