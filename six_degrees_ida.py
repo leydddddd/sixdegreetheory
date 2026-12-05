@@ -77,6 +77,17 @@ DOMAIN_WEIGHTS: Dict[str, float] = {
     "Concurrency / Sync": 0.45,
 }
 
+DOMAIN_SHORT_PREFIX: Dict[str, str] = {
+    "File / Storage I/O": "file",
+    "Networking / Protocol": "net",
+    "UI / Logging / Text": "ui",
+    "Memory / Allocation": "mem",
+    "Math / Physics / Transform": "math",
+    "Gameplay / Entity State": "game",
+    "Engine / Runtime / Bridge": "eng",
+    "Concurrency / Sync": "sync",
+}
+
 # Universal OS plumbing APIs that should not false-match domain keywords
 # (e.g. TlsSetValue != SSL/TLS networking, GetLastError != UI error text).
 GENERIC_OS_APIS: Set[str] = {
@@ -330,6 +341,75 @@ def classify_confidence(total_raw_score: float) -> str:
     return "high"
 
 
+def _clean_anchor_label(evidence_item: str) -> str:
+    """Extract a short, IDA-safe identifier from a landmark evidence string."""
+    if not evidence_item:
+        return "logic"
+    # Strip leading kind tag ('api:', 'sym:', 'str:') and trailing '(hop ...)'
+    s = re.sub(r"^(?:api|sym|str):", "", evidence_item.strip())
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip().strip('"').strip("'")
+    # Strip MSVC mangling prefix/suffix (?FuncName@Namespace@@...)
+    if s.startswith("?"):
+        s = s[1:].split("@@")[0].split("@")[0]
+    # Keep safe identifier characters, max 24 chars
+    s = re.sub(r"[^A-Za-z0-9_]+", "_", s).strip("_")
+    return (s[:24] or "logic")
+
+
+def evaluate_local_suggestion(
+    root_id: str,
+    root_name: str,
+    top_roles: List[Dict[str, Any]],
+    confidence: str,
+    shared_offsets: List[Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
+    """
+    Stage 3.1 (Local-First, $0):
+    Generate a deterministic name + IDA comment when evidence is clear, and decide
+    whether this function actually warrants AI escalation (last resort / speed-up).
+    """
+    top = top_roles[0] if top_roles else {"domain": "Unknown / Pure Logic", "probability": 1.0, "evidence": []}
+    top_dom = top.get("domain", "Unknown / Pure Logic")
+    top_prob = float(top.get("probability", 0.0))
+    ev_list = top.get("evidence", []) or []
+
+    ai_reasons: List[str] = []
+    if confidence in ("none", "low") or top_dom == "Unknown / Pure Logic":
+        ai_reasons.append("low_or_no_confidence")
+    if len(top_roles) >= 2:
+        second_prob = float(top_roles[1].get("probability", 0.0))
+        if (top_prob - second_prob) < 0.20 and confidence not in ("none", "low"):
+            ai_reasons.append("ambiguous_domain_split")
+    if shared_offsets:
+        multi_fn_offsets = [o for o in shared_offsets if len(o.get("touched_by", [])) >= 2]
+        if len(multi_fn_offsets) >= 3:
+            ai_reasons.append("rich_shared_struct_offsets")
+
+    # Deterministic naming only when unnamed and evidence is clear (HIGH/MEDIUM + dominant role)
+    addr_hex = root_id.replace("0x", "").replace("0X", "")
+    is_unnamed = root_name.startswith(("sub_", "FUN_", "loc_"))
+    suggested_name = None
+    if is_unnamed and confidence in ("high", "medium") and top_prob >= 0.55 and top_dom in DOMAIN_SHORT_PREFIX:
+        prefix = DOMAIN_SHORT_PREFIX[top_dom]
+        anchor = _clean_anchor_label(ev_list[0]) if ev_list else "fn"
+        suggested_name = f"sd_{prefix}_{anchor}_{addr_hex}"
+
+    # Deterministic concise IDA comment
+    if top_dom == "Unknown / Pure Logic":
+        comment = "[SixDegrees] Unknown / Pure Logic (no nearby landmarks; candidate for AI review)"
+    else:
+        ev_preview = ", ".join(_clean_anchor_label(e) for e in ev_list[:3])
+        comment = f"[SixDegrees] {top_dom} ({top_prob * 100:.1f}%, {confidence.upper()}) | via {ev_preview}"
+
+    return {
+        "suggested_name": suggested_name,
+        "comment": comment,
+        "solved_locally": len(ai_reasons) == 0,
+        "needs_ai": len(ai_reasons) > 0,
+        "ai_reasons": ai_reasons,
+    }
+
+
 def build_context_bundle(
     root_id: str,
     nodes: Dict[str, Dict[str, Any]],
@@ -347,6 +427,19 @@ def build_context_bundle(
         for off in info.get("offsets", []):
             all_offsets[off].append(f"{info.get('name', nid)} (hop {info.get('hop', 0)})")
 
+    shared_offsets = [
+        {"offset": off, "touched_by": fn_list[:6]}
+        for off, fn_list in sorted(all_offsets.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]
+    ]
+    root_name = nodes.get(root_id, {}).get("name", root_id)
+    local_suggestion = evaluate_local_suggestion(
+        root_id=root_id,
+        root_name=root_name,
+        top_roles=roles[:4],
+        confidence=confidence,
+        shared_offsets=shared_offsets,
+    )
+
     eff_hops = effective_hops if effective_hops is not None else max_hops
     return {
         "schema": "six-degrees-ida/v1",
@@ -361,10 +454,8 @@ def build_context_bundle(
             "confidence": confidence,
             "total_raw_score": total_raw,
             "top_roles": roles[:4],
-            "shared_offsets": [
-                {"offset": off, "touched_by": fn_list[:6]}
-                for off, fn_list in sorted(all_offsets.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]
-            ],
+            "shared_offsets": shared_offsets,
+            "local_suggestion": local_suggestion,
         },
         "nodes": list(nodes.values()),
         "edges": edges,
@@ -874,12 +965,29 @@ def propagate_landmarks_from_ida(
         if total_raw <= 0:
             continue
 
-        top_dom, top_sc = max(dom_map.items(), key=lambda kv: kv[1])
+        ranked_doms = sorted(dom_map.items(), key=lambda kv: kv[1], reverse=True)
+        top_dom, top_sc = ranked_doms[0]
         prob = round(top_sc / total_raw, 4)
         conf = classify_confidence(total_raw)
         seg = ida_segment.getseg(func_ea)
         seg_name = ida_segment.get_segm_name(seg) if seg else "unknown"
         segment_counts[seg_name] += 1
+
+        ev_list = sorted(set(func_dom_ev[func_ea][top_dom]))[:5]
+        mini_roles = [
+            {
+                "domain": d,
+                "probability": round(sc / total_raw, 4),
+                "evidence": sorted(set(func_dom_ev[func_ea][d]))[:5],
+            }
+            for d, sc in ranked_doms[:2]
+        ]
+        local_sug = evaluate_local_suggestion(
+            root_id=f"0x{func_ea:X}",
+            root_name=name,
+            top_roles=mini_roles,
+            confidence=conf,
+        )
 
         candidates_by_domain[top_dom].append({
             "id": f"0x{func_ea:X}",
@@ -890,11 +998,23 @@ def propagate_landmarks_from_ida(
             "raw_score": round(top_sc, 3),
             "total_raw_score": round(total_raw, 3),
             "confidence": conf,
-            "evidence": sorted(set(func_dom_ev[func_ea][top_dom]))[:5],
+            "evidence": ev_list,
+            "suggested_name": local_sug["suggested_name"],
+            "comment": local_sug["comment"],
+            "solved_locally": local_sug["solved_locally"],
+            "needs_ai": local_sug["needs_ai"],
+            "ai_reasons": local_sug["ai_reasons"],
         })
 
     ranked_map: Dict[str, List[Dict[str, Any]]] = {}
+    solved_local_cnt = 0
+    needs_ai_cnt = 0
     for dom, items in sorted(candidates_by_domain.items(), key=lambda kv: len(kv[1]), reverse=True):
+        for it in items:
+            if it["solved_locally"]:
+                solved_local_cnt += 1
+            else:
+                needs_ai_cnt += 1
         items.sort(key=lambda x: (-x["raw_score"], -x["probability"], x["name"]))
         ranked_map[dom] = items[:top_per_domain]
 
@@ -906,6 +1026,8 @@ def propagate_landmarks_from_ida(
         "summary": {
             "seeds_used": seed_report["total_seeds"],
             "mapped_functions_total": len(func_dom_scores),
+            "solved_locally_count": solved_local_cnt,
+            "needs_ai_count": needs_ai_cnt,
             "segment_breakdown": dict(sorted(segment_counts.items(), key=lambda kv: kv[1], reverse=True)),
             "domain_candidate_counts": {dom: len(items) for dom, items in candidates_by_domain.items()},
         },
