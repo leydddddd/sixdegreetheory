@@ -552,6 +552,145 @@ def build_ai_prompt_pack(
 
 
 # ---------------------------------------------------------------------------
+# Pluggable Symbol / Metadata Overlay (Read-Only In-Memory Adapter)
+# ---------------------------------------------------------------------------
+# Allows plugging in external symbol/metadata exports (Il2CppInspector il2cpp.json,
+# Il2CppDumper script.json, or generic {"0xADDR": "Name"} maps) without bloating
+# the engine-agnostic core or waiting for IDA to rename 200k+ functions.
+_OVERLAY_STATE: Dict[str, Any] = {
+    "source": None,
+    "format": None,
+    "symbols": {},   # ea_int -> {"name": str, "group": str, "kind": str}
+    "strings": {},   # ea_int -> str
+}
+
+
+def _parse_ea_any(val: Any) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        ea = int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+        return ea if ea > 0 else None
+    except ValueError:
+        return None
+
+
+def clear_symbol_overlay() -> None:
+    """Unload any active symbol/metadata overlay."""
+    _OVERLAY_STATE["source"] = None
+    _OVERLAY_STATE["format"] = None
+    _OVERLAY_STATE["symbols"] = {}
+    _OVERLAY_STATE["strings"] = {}
+
+
+def load_symbol_overlay(path: str, image_base: int = 0) -> Dict[str, Any]:
+    """
+    Load an external symbol/metadata JSON overlay into memory.
+    Auto-detects:
+      - Il2CppInspector `il2cpp.json` (addressMap.methodDefinitions / stringLiterals / typeInfoPointers)
+      - Il2CppDumper `script.json` (ScriptMethod / ScriptString / ScriptMetadata)
+      - Generic JSON map ({"0xADDR": "Name"} or [{"address": ..., "name": ...}])
+    """
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    symbols: Dict[int, Dict[str, str]] = {}
+    strings: Dict[int, str] = {}
+    fmt = "generic"
+
+    if isinstance(data, dict) and "addressMap" in data and isinstance(data["addressMap"], dict):
+        fmt = "il2cpp_inspector"
+        amap = data["addressMap"]
+
+        for section in ("methodDefinitions", "constructedGenericMethods"):
+            for item in amap.get(section, []) or []:
+                ea = _parse_ea_any(item.get("virtualAddress"))
+                if not ea:
+                    continue
+                ea += image_base
+                group = item.get("group") or ""
+                # Prefer readable dotNetSignature over mangled C++ name
+                dn_sig = item.get("dotNetSignature") or item.get("signature") or item.get("name") or ""
+                # Build concise Class.Method label from group + dotNetSignature
+                short_cls = group.split("/")[-1] if group else ""
+                method_part = dn_sig.split("(")[0].strip().split()[-1] if dn_sig else ""
+                label = f"{short_cls}.{method_part}" if (short_cls and method_part and short_cls not in method_part) else (method_part or dn_sig)
+                if label and ea not in symbols:
+                    symbols[ea] = {"name": label[:120], "group": group, "kind": "method"}
+
+        for item in amap.get("typeInfoPointers", []) or []:
+            ea = _parse_ea_any(item.get("virtualAddress"))
+            if ea:
+                dn_type = item.get("dotNetType") or item.get("name") or ""
+                if dn_type:
+                    symbols[ea + image_base] = {"name": f"TypeInfo:{dn_type[:90]}", "group": "", "kind": "type"}
+
+        for item in amap.get("stringLiterals", []) or []:
+            ea = _parse_ea_any(item.get("virtualAddress"))
+            txt = item.get("string")
+            if ea and isinstance(txt, str) and len(txt.strip()) >= 2:
+                strings[ea + image_base] = txt.strip()[:120]
+
+    elif isinstance(data, dict) and ("ScriptMethod" in data or "ScriptString" in data):
+        fmt = "il2cpp_dumper"
+        for item in data.get("ScriptMethod", []) or []:
+            ea = _parse_ea_any(item.get("Address"))
+            name = item.get("Name") or ""
+            if ea and name:
+                symbols[ea + image_base] = {"name": name[:120], "group": "", "kind": "method"}
+        for item in data.get("ScriptMetadata", []) or []:
+            ea = _parse_ea_any(item.get("Address"))
+            name = item.get("Name") or ""
+            if ea and name and (ea + image_base) not in symbols:
+                symbols[ea + image_base] = {"name": name[:120], "group": "", "kind": "type"}
+        for item in data.get("ScriptString", []) or []:
+            ea = _parse_ea_any(item.get("Address"))
+            val = item.get("Value")
+            if ea and isinstance(val, str) and len(val.strip()) >= 2:
+                strings[ea + image_base] = val.strip()[:120]
+
+    elif isinstance(data, dict):
+        for k, v in data.items():
+            ea = _parse_ea_any(k)
+            if ea and isinstance(v, str) and v.strip():
+                symbols[ea + image_base] = {"name": v.strip()[:120], "group": "", "kind": "symbol"}
+
+    elif isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            ea = _parse_ea_any(item.get("address") or item.get("ea") or item.get("virtualAddress"))
+            name = item.get("name") or item.get("label") or ""
+            if ea and name:
+                symbols[ea + image_base] = {"name": str(name)[:120], "group": str(item.get("group", "")), "kind": "symbol"}
+
+    _OVERLAY_STATE["source"] = path
+    _OVERLAY_STATE["format"] = fmt
+    _OVERLAY_STATE["symbols"] = symbols
+    _OVERLAY_STATE["strings"] = strings
+    return {
+        "source": path,
+        "format": fmt,
+        "symbols_loaded": len(symbols),
+        "strings_loaded": len(strings),
+    }
+
+
+def _overlay_name(ea: int) -> str | None:
+    rec = _OVERLAY_STATE["symbols"].get(ea)
+    return rec["name"] if rec else None
+
+
+def _overlay_string(ea: int) -> str | None:
+    return _OVERLAY_STATE["strings"].get(ea)
+
+
+# ---------------------------------------------------------------------------
 # IDA Pro Integration (Loaded only when running inside IDA)
 # ---------------------------------------------------------------------------
 IN_IDA = False
@@ -679,6 +818,16 @@ def _ida_is_data_global(ea: int) -> bool:
     return seg_name in (".data", ".bss", ".data.rel.ro", "__data", "__bss")
 
 
+def _ida_display_name(ea: int) -> str:
+    """Return IDA's symbol name, falling back to the loaded overlay if IDA only has sub_/unk_."""
+    ida_nm = ida_name.get_ea_name(ea) or f"sub_{ea:X}"
+    if ida_nm.startswith(("sub_", "FUN_", "loc_", "unk_", "qword_", "dword_", "off_", "byte_")):
+        ov = _overlay_name(ea)
+        if ov:
+            return ov
+    return ida_nm
+
+
 def _ida_extract_function_facts(
     func_ea: int,
     include_pseudocode: bool = False,
@@ -687,7 +836,7 @@ def _ida_extract_function_facts(
 ) -> Dict[str, Any]:
     """Extract strings, imports, struct offsets, shared globals, and optional pseudocode."""
     func = ida_funcs.get_func(func_ea)
-    name = ida_name.get_ea_name(func_ea) or f"sub_{func_ea:X}"
+    name = _ida_display_name(func_ea)
     strings: List[str] = []
     imports: List[str] = []
     import_xrefs: Dict[str, int] = {}
@@ -739,12 +888,16 @@ def _ida_extract_function_facts(
                         imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
                         _record_import(imp_name, target)
                         continue
-                    # Check for ASCII/UTF-8 or UTF-16 wide string literal
+                    # Check for ASCII/UTF-8, UTF-16 wide string literal, or overlay C# string literal
+                    ov_str = _overlay_string(target)
+                    if ov_str:
+                        strings.append(ov_str[:80])
+                        continue
                     decoded = _ida_read_string_literal(target)
                     if decoded:
                         strings.append(decoded)
                     elif _ida_is_data_global(target):
-                        gname = ida_name.get_ea_name(target) or f"unk_{target:X}"
+                        gname = _ida_display_name(target)
                         globals_touched.add(f"{gname} (0x{target:X})")
 
     pseudocode = None
@@ -1172,6 +1325,16 @@ def propagate_landmarks_from_ida(
 # ---------------------------------------------------------------------------
 # Goal-Directed Anchor Search (Keyword / String / Symbol -> Six Degrees Hunt)
 # ---------------------------------------------------------------------------
+FRAMEWORK_GROUP_PREFIXES = (
+    "mscorlib", "system.", "system/", "mono.", "unityengine.", "unity.", "newtonsoft.",
+)
+
+
+def _is_framework_group(group: str) -> bool:
+    low = (group or "").lower()
+    return any(low.startswith(p) for p in FRAMEWORK_GROUP_PREFIXES)
+
+
 def hunt_keyword_neighborhood_from_ida(
     keywords: List[str] | str,
     max_anchors: int = 25,
@@ -1181,6 +1344,8 @@ def hunt_keyword_neighborhood_from_ida(
     top_functions: int = 15,
     scan_strings: bool = True,
     max_string_scan: int = 60000,
+    group_filter: str | None = None,
+    prefer_app_code: bool = True,
 ) -> Dict[str, Any]:
     """
     Goal-directed RE data hunt: find strings and named symbols matching `keywords`,
@@ -1199,10 +1364,82 @@ def hunt_keyword_neighborhood_from_ida(
 
     def _matches(text: str) -> str | None:
         low = text.lower()
+        tokens = tokenize_landmark(text)
         for kw in kw_list:
-            if kw in low:
+            # Short keywords (<=4 chars like 'gem', 'hp', 'key') require whole-token
+            # match so 'WaterCovera[geM]odule' never false-matches 'gem'.
+            if len(kw) <= 4 and kw.isalnum():
+                if kw in tokens:
+                    return kw
+            elif kw in low:
                 return kw
         return None
+
+    # 0. If a symbol/metadata overlay is loaded, search overlay methods & C# string literals first!
+    if _OVERLAY_STATE["symbols"] or _OVERLAY_STATE["strings"]:
+        app_matches: List[Tuple[int, Dict[str, str], str]] = []
+        fw_matches: List[Tuple[int, Dict[str, str], str]] = []
+        gf_low = group_filter.lower() if group_filter else None
+
+        for ea, rec in _OVERLAY_STATE["symbols"].items():
+            if rec.get("kind") != "method":
+                continue
+            grp = rec.get("group", "")
+            if gf_low and gf_low not in grp.lower():
+                continue
+            nm = rec["name"]
+            hit_kw = _matches(nm) or _matches(grp)
+            if not hit_kw:
+                continue
+            if prefer_app_code and _is_framework_group(grp):
+                if len(fw_matches) < max_anchors:
+                    fw_matches.append((ea, rec, hit_kw))
+            else:
+                app_matches.append((ea, rec, hit_kw))
+                if len(app_matches) >= max_anchors * 2:
+                    break
+
+        for ea, rec, hit_kw in (app_matches + fw_matches):
+            if len(anchors) >= max_anchors:
+                break
+            if ea in seen_anchor_ea or not ida_funcs.get_func(ea):
+                continue
+            seen_anchor_ea.add(ea)
+            nm = rec["name"]
+            grp = rec.get("group", "")
+            anchors.append({
+                "ea": f"0x{ea:X}",
+                "ea_int": ea,
+                "kind": "overlay_method",
+                "label": f"{nm} [{grp.split('/')[0]}]" if grp else nm,
+                "matched_keyword": hit_kw,
+                "xref_count": 1,
+                "weight": 1.2,
+            })
+
+        for ea, txt in _OVERLAY_STATE["strings"].items():
+            if len(anchors) >= max_anchors:
+                break
+            hit_kw = _matches(txt)
+            if not hit_kw or ea in seen_anchor_ea:
+                continue
+            xref_cnt = 0
+            for _ in idautils.XrefsTo(ea, 0):
+                xref_cnt += 1
+                if xref_cnt >= 256:
+                    break
+            if xref_cnt == 0:
+                continue
+            seen_anchor_ea.add(ea)
+            anchors.append({
+                "ea": f"0x{ea:X}",
+                "ea_int": ea,
+                "kind": "overlay_string",
+                "label": txt[:80],
+                "matched_keyword": hit_kw,
+                "xref_count": xref_cnt,
+                "weight": round(idf_damping(xref_cnt) * 1.3, 4),
+            })
 
     # 1. Fast scan of named symbols (exports, imports, named funcs/globals)
     for ea, name in idautils.Names():
@@ -1270,8 +1507,12 @@ def hunt_keyword_neighborhood_from_ida(
     best_contrib: Dict[Tuple[int, str], Tuple[float, str]] = {}
     for anc in anchors:
         anc_ea = anc["ea_int"]
-        anc_label = f'{anc["kind"]}:"{anc["label"][:36]}"'
+        anc_label = f'{anc["kind"]}:"{anc["label"][:44]}"'
         base_w = anc["weight"]
+
+        # If the anchor itself is a matched method (e.g. from overlay), score it directly at 0-hop
+        if anc["kind"] == "overlay_method":
+            best_contrib[(anc_ea, anc_label)] = (base_w, f"{anc_label} (0-hop direct)")
 
         frontier: List[Tuple[int, int, str]] = [(anc_ea, 0, anc_label)]
         visited: Set[int] = {anc_ea}
