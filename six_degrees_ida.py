@@ -63,6 +63,51 @@ DOMAIN_PATTERNS: Dict[str, List[str]] = {
         "component", "assetbundle", "animator", "shader", "jni", "jnienv",
         "findclass", "getmethodid", "jobject", "jclass", "android",
     ],
+    "Concurrency / Sync": [
+        "mutex", "futex", "semaphore", "spinlock", "rwlock", "condvar",
+        "criticalsection", "entercriticalsection", "leavecriticalsection",
+        "waitforsingleobject", "waitformultipleobjects", "interlocked",
+        "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_create",
+    ],
+}
+
+# Domain-level relative weights (low-level plumbing like Concurrency/Sync
+# shouldn't overpower primary behavioral domains like Networking or File I/O).
+DOMAIN_WEIGHTS: Dict[str, float] = {
+    "Concurrency / Sync": 0.45,
+}
+
+# Universal OS plumbing APIs that should not false-match domain keywords
+# (e.g. TlsSetValue != SSL/TLS networking, GetLastError != UI error text).
+GENERIC_OS_APIS: Set[str] = {
+    "getlasterror", "setlasterror",
+    "tlssetvalue", "tlsgetvalue", "tlsalloc", "tlsfree",
+    "flssetvalue", "flsgetvalue", "flsalloc", "flsfree",
+    "getcurrentthreadid", "getcurrentprocessid", "getcurrentthread", "getcurrentprocess",
+    "queryperformancecounter", "queryperformancefrequency", "gettickcount", "gettickcount64",
+    "sleep", "sleepex", "switchtothread", "errno", "__errno_location",
+}
+
+# Explicit API -> Domain overrides for high-signal platform APIs whose names
+# might otherwise collide with generic keywords (e.g. WSAGetLastError).
+API_DOMAIN_OVERRIDES: Dict[str, str] = {
+    "wsagetlasterror": "Networking / Protocol",
+    "wsasetlasterror": "Networking / Protocol",
+    "wsastartup": "Networking / Protocol",
+    "wsacleanup": "Networking / Protocol",
+    "wsasend": "Networking / Protocol",
+    "wsarecv": "Networking / Protocol",
+    "wsasocketw": "Networking / Protocol",
+    "wsasocketa": "Networking / Protocol",
+    "getaddrinfo": "Networking / Protocol",
+    "freeaddrinfo": "Networking / Protocol",
+    "inet_ntop": "Networking / Protocol",
+    "inet_pton": "Networking / Protocol",
+}
+
+SYNC_TOKENS: Set[str] = {
+    "mutex", "futex", "semaphore", "spinlock", "rwlock", "condvar",
+    "criticalsection", "interlocked", "lock", "unlock",
 }
 
 # x86/x64: [rax+0x18] or [rdi+16] (skip stack/frame pointers rsp/esp/rbp/ebp)
@@ -139,11 +184,27 @@ def extract_offsets_from_disasm(disasm: str) -> Set[str]:
     return found
 
 
-def score_landmark_text(text: str) -> Dict[str, float]:
+def score_landmark_text(text: str, is_api: bool = False) -> Dict[str, float]:
     """Return raw domain matches for a single landmark string or symbol name."""
+    if not text:
+        return {}
+    clean_low = text.strip().lower()
+    if is_api:
+        if clean_low in GENERIC_OS_APIS:
+            return {}
+        if clean_low in API_DOMAIN_OVERRIDES:
+            return {API_DOMAIN_OVERRIDES[clean_low]: 1.0}
+
     tokens = tokenize_landmark(text)
     if not tokens:
         return {}
+
+    # If an API/symbol is clearly a low-level synchronization primitive (e.g.
+    # Baselib_SystemFutex_Wait@il2cpp_baselib), score it only as Concurrency/Sync
+    # so its runtime namespace doesn't inflate Engine/Runtime/Bridge.
+    if is_api and (tokens & SYNC_TOKENS):
+        return {"Concurrency / Sync": 1.0}
+
     hits: Dict[str, float] = {}
     for domain, keywords in DOMAIN_PATTERNS.items():
         for kw in keywords:
@@ -153,13 +214,22 @@ def score_landmark_text(text: str) -> Dict[str, float]:
     return hits
 
 
+def idf_damping(xref_count: int) -> float:
+    """
+    Ubiquity damping (TF-IDF style): landmarks called in 1-2 places keep full
+    weight (1.0), while plumbing called in hundreds of places decays smoothly.
+    """
+    return 1.0 / math.log2(max(2.0, float(xref_count)))
+
+
 def compute_probabilistic_roles(
     nodes: Dict[str, Dict[str, Any]],
     hop_decay: float = 0.5,
 ) -> List[Dict[str, Any]]:
     """
     Propagate landmark evidence across the k-hop neighborhood with exponential
-    hop decay (weight = hop_decay ** hop) and normalize into probabilities.
+    hop decay (weight = hop_decay ** hop) and IDF ubiquity damping, then
+    normalize into probabilities.
     """
     raw_scores: Dict[str, float] = defaultdict(float)
     evidence: Dict[str, List[str]] = defaultdict(list)
@@ -167,26 +237,33 @@ def compute_probabilistic_roles(
     for node_id, info in nodes.items():
         hop = info.get("hop", 0)
         weight = hop_decay ** hop
+        import_xrefs: Dict[str, int] = info.get("import_xrefs", {})
 
         # Score function name if non-generic (not sub_ / FUN_)
         name = info.get("name", "")
         if name and not name.startswith(("sub_", "FUN_", "loc_")):
-            for dom, val in score_landmark_text(name).items():
-                raw_scores[dom] += val * weight * 1.4
+            for dom, val in score_landmark_text(name, is_api=False).items():
+                dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
+                raw_scores[dom] += val * weight * 1.4 * dom_w
                 evidence[dom].append(f"sym:{name} (hop {hop})")
 
         # Score strings referenced by this node
         for s in info.get("strings", []):
-            for dom, val in score_landmark_text(s).items():
-                raw_scores[dom] += val * weight * 1.6
+            for dom, val in score_landmark_text(s, is_api=False).items():
+                dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
+                raw_scores[dom] += val * weight * 1.6 * dom_w
                 short = s if len(s) <= 28 else s[:25] + "..."
                 evidence[dom].append(f'str:"{short}" (hop {hop})')
 
-        # Score imported APIs called by this node
+        # Score imported APIs called by this node (with IDF ubiquity damping)
         for imp in info.get("imports", []):
-            for dom, val in score_landmark_text(imp).items():
-                raw_scores[dom] += val * weight * 1.8
-                evidence[dom].append(f"api:{imp} (hop {hop})")
+            for dom, val in score_landmark_text(imp, is_api=True).items():
+                dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
+                xref_cnt = import_xrefs.get(imp, 1)
+                damp = idf_damping(xref_cnt)
+                raw_scores[dom] += val * weight * 1.8 * dom_w * damp
+                xref_note = f", {xref_cnt}x" if xref_cnt > 2 else ""
+                evidence[dom].append(f"api:{imp} (hop {hop}{xref_note})")
 
     total = sum(raw_scores.values())
     if total <= 0:
@@ -293,15 +370,33 @@ def _ida_is_thunk_to_import(func) -> str | None:
     return None
 
 
+def _ida_count_xrefs_capped(ea: int, cap: int = 512) -> int:
+    """Count incoming xrefs to an address up to `cap` (fast even on huge binaries)."""
+    count = 0
+    for _ in idautils.XrefsTo(ea, 0):
+        count += 1
+        if count >= cap:
+            break
+    return max(1, count)
+
+
 def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) -> Dict[str, Any]:
     """Extract strings, imports, struct offsets, and optional pseudocode from a function."""
     func = ida_funcs.get_func(func_ea)
     name = ida_name.get_ea_name(func_ea) or f"sub_{func_ea:X}"
     strings: List[str] = []
     imports: List[str] = []
+    import_xrefs: Dict[str, int] = {}
     offsets: Set[str] = set()
     callees: Set[int] = set()
     callers: Set[int] = set()
+
+    def _record_import(imp_name: str, imp_ea: int) -> None:
+        if not imp_name:
+            return
+        imports.append(imp_name)
+        if imp_name not in import_xrefs:
+            import_xrefs[imp_name] = _ida_count_xrefs_capped(imp_ea)
 
     if func:
         # Walk callers (incoming code xrefs to function start)
@@ -323,19 +418,17 @@ def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) 
                     if callee_fn and callee_fn.start_ea != func.start_ea:
                         imp_name = _ida_is_thunk_to_import(callee_fn)
                         if imp_name:
-                            imports.append(imp_name)
+                            _record_import(imp_name, callee_fn.start_ea)
                         else:
                             callees.add(callee_fn.start_ea)
                     elif _ida_is_import(target):
                         imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
-                        if imp_name:
-                            imports.append(imp_name)
+                        _record_import(imp_name, target)
                 else:
                     # Indirect IAT calls (e.g. PE x64 `call cs:UnityMain2`) appear as data xrefs to SEG_XTRN
                     if _ida_is_import(target):
                         imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
-                        if imp_name:
-                            imports.append(imp_name)
+                        _record_import(imp_name, target)
                         continue
                     # Check for ASCII/UTF-8 string literal
                     raw_str = idc.get_strlit_contents(target, -1, ida_nalt.STRTYPE_C)
@@ -356,12 +449,14 @@ def _ida_extract_function_facts(func_ea: int, include_pseudocode: bool = False) 
         except Exception:
             pseudocode = None
 
+    top_imports = sorted(set(imports))[:12]
     return {
         "id": f"0x{func_ea:X}",
         "ea": func_ea,
         "name": name,
         "strings": sorted(set(strings))[:10],
-        "imports": sorted(set(imports))[:12],
+        "imports": top_imports,
+        "import_xrefs": {k: import_xrefs[k] for k in top_imports if k in import_xrefs},
         "offsets": sorted(offsets)[:12],
         "callers": sorted(callers),
         "callees": sorted(callees),
@@ -435,6 +530,7 @@ def extract_khop_from_ida(
             "hop": f["hop"],
             "strings": f["strings"],
             "imports": f["imports"],
+            "import_xrefs": f.get("import_xrefs", {}),
             "offsets": f["offsets"],
             "pseudocode": f["pseudocode"],
         }
