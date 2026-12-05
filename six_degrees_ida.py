@@ -588,14 +588,98 @@ def clear_symbol_overlay() -> None:
     _OVERLAY_STATE["strings"] = {}
 
 
+def _load_csharp_stub_overlay(path: str, image_base: int = 0) -> Dict[int, Dict[str, str]]:
+    """
+    Fast single-pass streaming parser for Il2CppInspector (`il2cpp.cs`) and
+    Il2CppDumper (`dump.cs`) C# stub files. Extracts method virtual addresses
+    (e.g. `// 0x00000001870A97E0-0x...` or `// RVA: 0x... VA: 0x...`) without
+    requiring a huge JSON load.
+    """
+    symbols: Dict[int, Dict[str, str]] = {}
+    cur_ns = ""
+    cur_type = ""
+    pending_rva_va: int | None = None
+
+    ns_re = re.compile(r"^\s*(?://\s*Namespace:\s*|namespace\s+)([A-Za-z0-9_.]+)")
+    type_re = re.compile(r"\b(?:class|struct|interface|enum)\s+([A-Za-z0-9_`<>,.]+)")
+    va_inline_re = re.compile(r"//\s*(0x[0-9a-fA-F]+)(?:-0x[0-9a-fA-F]+)?")
+    va_comment_re = re.compile(r"//\s*RVA:\s*(0x[0-9a-fA-F]+).*?VA:\s*(0x[0-9a-fA-F]+)")
+    method_name_re = re.compile(r"([A-Za-z0-9_.<>~`]+)\s*\(")
+
+    with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if "Namespace:" in line or line.lstrip().startswith("namespace "):
+                m_ns = ns_re.search(line)
+                if m_ns:
+                    cur_ns = m_ns.group(1).strip()
+                continue
+
+            if "TypeDefIndex:" in line or (
+                any(k in line for k in (" class ", " struct ", " interface "))
+                and not line.lstrip().startswith("//")
+                and "(" not in line
+            ):
+                m_t = type_re.search(line)
+                if m_t:
+                    cur_type = m_t.group(1).strip()
+                continue
+
+            # Il2CppDumper dump.cs style: comment line precedes method signature
+            if "RVA:" in line and "VA:" in line:
+                m_va = va_comment_re.search(line)
+                if m_va:
+                    va = _parse_ea_any(m_va.group(2))
+                    rva = _parse_ea_any(m_va.group(1))
+                    pending_rva_va = va if va else ((rva + image_base) if rva else None)
+                continue
+
+            ea = None
+            if pending_rva_va is not None:
+                ea = pending_rva_va
+                pending_rva_va = None
+            elif "// 0x" in line and "(" in line:
+                m_in = va_inline_re.search(line)
+                if m_in:
+                    ea = _parse_ea_any(m_in.group(1))
+                    if ea and image_base and ea < image_base:
+                        ea += image_base
+
+            if ea and ea not in symbols:
+                code_part = line.split("//")[0]
+                m_fn = method_name_re.search(code_part)
+                if m_fn:
+                    mname = m_fn.group(1).strip()
+                    label = f"{cur_type}.{mname}" if cur_type else mname
+                    symbols[ea] = {
+                        "name": label[:120],
+                        "group": cur_ns or cur_type,
+                        "kind": "method",
+                    }
+    return symbols
+
+
 def load_symbol_overlay(path: str, image_base: int = 0) -> Dict[str, Any]:
     """
-    Load an external symbol/metadata JSON overlay into memory.
+    Load an external symbol/metadata overlay into memory.
     Auto-detects:
+      - Il2CppInspector / Il2CppDumper C# stubs (`il2cpp.cs`, `dump.cs`) — fast streaming
       - Il2CppInspector `il2cpp.json` (addressMap.methodDefinitions / stringLiterals / typeInfoPointers)
       - Il2CppDumper `script.json` (ScriptMethod / ScriptString / ScriptMetadata)
       - Generic JSON map ({"0xADDR": "Name"} or [{"address": ..., "name": ...}])
     """
+    if path.lower().endswith(".cs"):
+        symbols = _load_csharp_stub_overlay(path, image_base=image_base)
+        _OVERLAY_STATE["source"] = path
+        _OVERLAY_STATE["format"] = "csharp_stub"
+        _OVERLAY_STATE["symbols"] = symbols
+        _OVERLAY_STATE["strings"] = {}
+        return {
+            "source": path,
+            "format": "csharp_stub",
+            "symbols_loaded": len(symbols),
+            "strings_loaded": 0,
+        }
+
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
 
