@@ -481,6 +481,77 @@ class TestResourceBudgetsAndScopeSafety(unittest.TestCase):
         self.assertEqual(sdi._ida_clean_import_name(mangled), "il2cpp_baselib::Baselib_SystemSemaphore_Acquire")
         self.assertEqual(sdg._clean_import_name(mangled), "il2cpp_baselib::Baselib_SystemSemaphore_Acquire")
 
+    def test_root_thunk_passthrough_promotes_real_target(self) -> None:
+        from tests.fakes import FakeBackend
+
+        graph = {
+            0x1000: {
+                "name": "il2cpp_gchandle_new",
+                "is_thunk": True,
+                "callees": [0x2000],
+                "callee_edge_types": {0x2000: "tail_call"},
+                "callers": [],
+                "pseudocode": "return il2cpp_gchandle_new_0();",
+            },
+            0x2000: {
+                "name": "il2cpp_gchandle_new_0",
+                "callees": [0x3000],
+                "callers": [0x1000],
+                "globals": ["g_GcHandleTable (0x9000)"],
+                "pseudocode": "uint32_t il2cpp_gchandle_new_0(void* obj) { return alloc_handle(obj); }",
+            },
+            0x3000: {
+                "name": "sub_3000",
+                "callees": [],
+                "callers": [0x2000],
+                "imports": ["malloc"],
+                "import_xrefs": {"malloc": 2},
+            },
+        }
+        backend = FakeBackend(graph=graph, binary_name="GameAssembly.dll")
+        bundle = sd.extract_khop(backend, 0x1000, max_hops=2)
+        self.assertEqual(bundle["root"], "0x2000")
+        self.assertEqual(bundle["resolved_from_thunk"], {"id": "0x1000", "name": "il2cpp_gchandle_new"})
+        self.assertEqual(sd.validate_bundle_schema(bundle), [])
+        root_node = next(n for n in bundle["nodes"] if n["id"] == "0x2000")
+        self.assertIn("alloc_handle", root_node["pseudocode"])
+        self.assertFalse(root_node["is_hub"])
+        pkt = sd.build_ai_prompt_pack(bundle)
+        self.assertIn("via thunk il2cpp_gchandle_new", pkt["prompt"])
+
+        # Can also opt out explicitly
+        raw_bundle = sd.extract_khop(backend, 0x1000, follow_root_thunk=False)
+        self.assertEqual(raw_bundle["root"], "0x1000")
+
+    def test_hunt_filters_ida_auto_string_data_labels_but_keeps_real_functions(self) -> None:
+        from tests.fakes import FakeBackend
+
+        self.assertTrue(sd.is_auto_string_label("aSystemNetHttpD"))
+        self.assertTrue(sd.is_auto_string_label("aSocketaddress"))
+        self.assertTrue(sd.is_auto_string_label("asc_18001234"))
+        self.assertFalse(sd.is_auto_string_label("WSASend"))
+        self.assertFalse(sd.is_auto_string_label("s_SocketManager"))
+
+        graph = {
+            0x1000: {"name": "aSocketFunc", "callers": [0x2000], "callees": []},
+            0x2000: {"name": "sub_2000", "callers": [], "callees": [0x1000]},
+        }
+        backend = FakeBackend(
+            graph=graph,
+            named_symbols=[
+                (0x9000, "aSystemNetHttpD"),  # data label (not a function) -> must be skipped
+                (0x9010, "aSocketaddress"),   # data label -> must be skipped
+                (0x1000, "aSocketFunc"),      # actual function entry -> must be kept!
+            ],
+            xref_counts={0x9000: 1, 0x9010: 1, 0x1000: 1},
+            string_callers={0x9000: [0x2000], 0x9010: [0x2000]},
+        )
+        res = sd.hunt_keyword_neighborhood(backend, "socket,http", scan_strings=False)
+        labels = [a["label"] for a in res["anchors"]]
+        self.assertNotIn("aSystemNetHttpD", labels)
+        self.assertNotIn("aSocketaddress", labels)
+        self.assertIn("aSocketFunc", labels)
+
 
 if __name__ == "__main__":
     unittest.main()

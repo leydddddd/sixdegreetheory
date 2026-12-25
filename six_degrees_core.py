@@ -368,9 +368,25 @@ UNNAMED_SYMBOL_PREFIXES: Tuple[str, ...] = (
 )
 
 
+_IDA_AUTO_STR_LABEL_RE = re.compile(r"^a[A-Z][A-Za-z0-9_]{2,}$")
+
+
 def is_unnamed_symbol(name: str) -> bool:
     """Return True if `name` is an auto-generated IDA or Ghidra placeholder symbol."""
     return bool(name) and name.startswith(UNNAMED_SYMBOL_PREFIXES)
+
+
+def is_auto_string_label(name: str) -> bool:
+    """
+    Return True for disassembler auto-generated data-string labels
+    (e.g. IDA's `aSystemNetHttpD`, `aSocketaddress`, `asc_18001234`, `unicode_*`).
+    """
+    if not name:
+        return False
+    low = name.lower()
+    if low.startswith(("asc_", "unicode_", "utf16_", "str_")):
+        return True
+    return bool(_IDA_AUTO_STR_LABEL_RE.match(name))
 
 
 CRT_PREFIXES = (
@@ -1252,8 +1268,10 @@ def build_ai_prompt_pack(
         sites_note = f" ({', '.join(root_sites[:3])})" if root_sites else ""
         conf_line += f" | Indirect Cliffs: {root_cliffs}{sites_note}"
 
+    thunk_meta = bundle.get("resolved_from_thunk")
+    thunk_note = f" [via thunk {thunk_meta.get('name')} ({thunk_meta.get('id')})]" if isinstance(thunk_meta, dict) and thunk_meta.get("name") else ""
     prompt_parts = [
-        f"Binary: {bundle.get('binary')} | Target: {root_node.get('name')} ({root_id})",
+        f"Binary: {bundle.get('binary')} | Target: {root_node.get('name')} ({root_id}){thunk_note}",
         conf_line,
         "",
         "Neighborhood Roles:",
@@ -1772,21 +1790,78 @@ def _extract_khop_graph(
     )
 
 
-def extract_khop(backend: BinaryBackend, root_ea: int, **kwargs: Any) -> Dict[str, Any]:
+def _resolve_root_thunk(backend: BinaryBackend, start_ea: int, max_depth: int = 3) -> Tuple[int, Dict[str, str] | None]:
+    """
+    If `start_ea` is a thin export/jump thunk (e.g. `il2cpp_gchandle_new` ->
+    `il2cpp_gchandle_new_0`), follow up to `max_depth` hops to the real target
+    function so hop-0 decompilation and BFS inspect the actual implementation.
+    """
+    cur_ea = start_ea
+    orig_name = backend.display_name(start_ea)
+    visited: Set[int] = {cur_ea}
+
+    for _ in range(max_depth):
+        facts = backend.function_facts(cur_ea, include_pseudocode=False)
+        callees = list(facts.get("callees") or [])
+        if len(callees) != 1:
+            break
+        target_ea = callees[0]
+        if target_ea in visited:
+            break
+        edge_type = (facts.get("callee_edge_types") or {}).get(target_ea, "calls")
+        is_thin_stub = (
+            backend.is_thunk(cur_ea)
+            or (
+                edge_type == "tail_call"
+                and not facts.get("strings")
+                and not facts.get("imports")
+                and not facts.get("offsets")
+            )
+        )
+        if not is_thin_stub:
+            break
+        resolved_target = backend.function_start(target_ea)
+        if resolved_target is None or resolved_target != target_ea:
+            break
+        # Don't hop into a dead-end import stub that has no callees/body of its own
+        if backend.is_thunk(resolved_target):
+            next_facts = backend.function_facts(resolved_target, include_pseudocode=False)
+            if not next_facts.get("callees"):
+                break
+        visited.add(resolved_target)
+        cur_ea = resolved_target
+
+    if cur_ea != start_ea:
+        return cur_ea, {"id": f"0x{start_ea:X}", "name": orig_name}
+    return start_ea, None
+
+
+def extract_khop(
+    backend: BinaryBackend,
+    root_ea: int,
+    follow_root_thunk: bool = True,
+    **kwargs: Any,
+) -> Dict[str, Any]:
     """
     Extract a k-hop context bundle around `root_ea` using any `BinaryBackend`.
     """
     start_ea = backend.function_start(root_ea)
     if start_ea is None:
         raise ValueError(f"No function found at cursor 0x{root_ea:X}")
+    thunk_info: Dict[str, str] | None = None
+    if follow_root_thunk:
+        start_ea, thunk_info = _resolve_root_thunk(backend, start_ea)
     bin_name = backend.binary_name() or "binary"
-    return _extract_khop_graph(
+    bundle = _extract_khop_graph(
         root_ea=start_ea,
         get_facts_fn=lambda ea, inc_pseudo: backend.function_facts(ea, include_pseudocode=inc_pseudo),
         get_name_fn=backend.display_name,
         binary_name=bin_name,
         **kwargs,
     )
+    if thunk_info:
+        bundle["resolved_from_thunk"] = thunk_info
+    return bundle
 
 
 def collect_landmark_seeds(
@@ -2203,6 +2278,8 @@ def hunt_keyword_neighborhood(
         if len(anchors) >= max_anchors:
             break
         if not name or is_unnamed_symbol(name):
+            continue
+        if is_auto_string_label(name) and backend.function_start(ea) != ea:
             continue
         if is_crt_boilerplate(name) or looks_obfuscated_symbol(name):
             continue
