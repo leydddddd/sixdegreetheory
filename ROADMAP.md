@@ -81,20 +81,20 @@
 
 ### Step 4.4 — Headless Ghidra & IDA CLI Backends
 
-- [ ] **Build Ghidra Backend (`six_degrees_ghidra.py` — PyGhidra / Ghidra 11–12+):** Implement `BinaryBackend` using Ghidra's `FunctionManager`, `ReferenceManager`, `SymbolTable`, and `DecompInterface`, wired directly into `sixdeg --backend ghidra` and Script Manager, emitting the **exact same `six-degrees-ida/v1` JSON schema**.
+- [x] **Build Ghidra Backend (`six_degrees_ghidra.py` — PyGhidra / Ghidra 11–12+):** Implement `BinaryBackend` using Ghidra's `FunctionManager`, `ReferenceManager`, `SymbolTable`, and `DecompInterface`, wired directly into `sixdeg --backend ghidra` and Script Manager, emitting the **exact same `six-degrees-ida/v1` JSON schema** (with `detect_ghidra_dir` auto-detecting local Ghidra via `GHIDRA_INSTALL_DIR` / `lastrun`).
 - [x] **Wire Headless IDA Backend (`sixdeg --backend ida`):** Headless in-process execution via IDA Pro 9.0+ `idalib` (`idapro`) with auto-detected `IDADIR`, multi-`--root` batching, and cached `.i64` reuse (optional live-GUI localhost bridge deferred if needed).
-- [ ] **Cross-Backend Parity Check:** Verify matching top-domain inference and high neighborhood overlap between IDA and Ghidra on the same binary.
+- [ ] **Cross-Backend Parity Check:** Implemented `compare_bundles` (`six_degrees_core.py`) and `tools/compare_bundles.py` (unit-tested); pending live PyGhidra run against IDA on `mini_sim_stripped.exe` once `pyghidra` + `jpype1` is installed in Python.
 
-### Step 4.5 — Zero-Dependency Local Web Workbench (`sixdeg web`)
+### Step 4.5 — Zero-Dependency Local Web Workbench (`sixdeg web`) (Complete)
 
-- [ ] **Local Stdlib Web Server + Unified Dashboard (`visualizer/index.html`):** Serve a zero-dependency local web app via Python's built-in `http.server` (`sixdeg web`) that exposes every SixDegrees feature in one interconnected browser UI:
+- [x] **Local Stdlib Web Server + Unified Dashboard (`six_degrees_web.py` + `visualizer/index.html`):** Serve a zero-dependency local web app via Python's built-in `http.server` (`sixdeg web`) that exposes every SixDegrees feature in one interconnected browser UI:
   - Browse all workspace packets (Subsystem Maps, Keyword Hunts, Dump Triages, k-Hop Contexts) and click any function to jump into or generate its interconnected k-hop spider-web.
-  - One-click **"Copy AI Packet"** (~400-token prompt) for pasting into any external LLM.
-  - Trigger Dump Hunt, Ghidra/IDA Context, Overlay load, and Custom Domain Packs directly through local API endpoints backed by `six_degrees_core.py`.
+  - One-click **"Copy AI Packet"** (~400-token prompt) for pasting into any external LLM (works both live via `/api/packet` and offline via client-side fallback).
+  - Trigger Dump Hunt, Dump Context, and warm Ghidra/IDA Context/Hunt/Map queries (with Overlay, Domain Pack, and ABI Profile controls) directly through local API endpoints backed by `six_degrees_core.py`.
 
 ### Remaining Polish Items (Post-Split Validation)
 
-- [ ] **Non-Unity Native Test Case:** Validate on a pure C/C++/Rust binary (e.g., open-source game or native library like Lua + `mini_sim`) to confirm zero Unity bias.
+- [ ] **Non-Unity Native Test Case:** Pure-C MSVC `mini_sim_stripped.exe` live-validated with headless IDA (**5/5** probes accurate, zero Unity bias, exposed & fixed C99 float math tokens + shared-offset sort priority — see `docs/benchmarks/native_validation.md`). Lua 5.4 multi-target check + live IDA-vs-Ghidra parity run remain.
 
 ---
 

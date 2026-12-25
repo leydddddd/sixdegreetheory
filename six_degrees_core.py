@@ -3,7 +3,7 @@ Six Degrees Core — Disassembler-Agnostic k-Hop Landmark & Probabilistic Contex
 ====================================================================================
 Pure-Python (stdlib-only) core module for SixDegrees. Contains zero IDA Pro or
 Ghidra imports and defines the `BinaryBackend` Protocol consumed by backend
-adapters (`six_degrees_ida.py`, future `six_degrees_ghidra.py`, and test fakes).
+adapters (`six_degrees_ida.py`, `six_degrees_ghidra.py`, and test fakes).
 
 Can also be executed directly to inspect the built-in stripped-binary demo:
   python six_degrees_core.py
@@ -25,7 +25,8 @@ from typing import Any, Callable, Dict, Iterable, List, Protocol, Set, Tuple, ru
 # ---------------------------------------------------------------------------
 DOMAIN_PATTERNS: Dict[str, List[str]] = {
     "File / Storage I/O": [
-        "fopen", "fread", "fwrite", "fclose", "open", "read", "write",
+        "fopen", "fopen_s", "wfopen", "fread", "fwrite", "fclose", "fgets",
+        "fseek", "ftell", "fflush", "open", "read", "write",
         "createfile", "readfile", "writefile", "save", "load", "config",
         "file", "path", "stream", "serialize", "deserialize", "json", "dat",
     ],
@@ -35,18 +36,22 @@ DOMAIN_PATTERNS: Dict[str, List[str]] = {
         "rpc", "photon", "websocket", "client", "server",
     ],
     "UI / Logging / Text": [
-        "printf", "puts", "sprintf", "snprintf", "log", "print", "format",
-        "ui", "hud", "text", "label", "render", "draw", "window", "error", "warn",
-        "canvas", "button", "dialog", "android_log_print",
+        "printf", "vprintf", "wprintf", "puts", "putchar", "sprintf", "snprintf",
+        "log", "print", "format", "ui", "hud", "text", "label", "render", "draw",
+        "window", "error", "warn", "canvas", "button", "dialog", "android_log_print",
     ],
     "Memory / Allocation": [
         "malloc", "calloc", "realloc", "free", "new", "delete", "memcpy",
         "memset", "memmove", "virtualalloc", "heapalloc", "alloc", "gc",
     ],
     "Math / Physics / Transform": [
-        "sin", "cos", "tan", "sqrt", "atan", "vec", "vector", "vector2", "vector3",
-        "quaternion", "matrix", "transform", "position", "rotation", "velocity",
-        "raycast", "physics", "delta", "gravity", "clamp", "lerp", "collider", "rigidbody",
+        "sin", "sinf", "cos", "cosf", "tan", "tanf", "sqrt", "sqrtf",
+        "atan", "atanf", "atan2", "atan2f", "asin", "asinf", "acos", "acosf",
+        "fabs", "fabsf", "floor", "floorf", "ceil", "ceilf", "pow", "powf",
+        "fmod", "fmodf", "hypot", "hypotf",
+        "vec", "vector", "vector2", "vector3", "quaternion", "matrix", "transform",
+        "position", "rotation", "velocity", "raycast", "physics", "delta",
+        "gravity", "clamp", "lerp", "collider", "rigidbody",
     ],
     "Gameplay / Entity State": [
         "health", "hp", "damage", "heal", "player", "enemy", "inventory",
@@ -1043,11 +1048,12 @@ def build_context_bundle(
         for g in info.get("globals", []):
             all_globals[g].append(label)
 
-    def _shared_offset_sort_key(kv: Tuple[str, List[str]]) -> Tuple[int, int, int, str]:
+    def _shared_offset_sort_key(kv: Tuple[str, List[str]]) -> Tuple[int, int, int, int, str]:
         off, fn_list = kv
         val = parse_offset_value(off)
+        not_shared = 0 if len(fn_list) >= 2 else 1
         is_hdr = 1 if (val is not None and val <= 0x18 and len(nodes) > 10) else 0
-        return (is_hdr, -len(fn_list), val if val is not None else 0, off)
+        return (not_shared, is_hdr, -len(fn_list), val if val is not None else 0, off)
 
     shared_offsets = [
         {

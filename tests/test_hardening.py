@@ -381,6 +381,33 @@ class TestUniformMultiChannelFiltering(unittest.TestCase):
 
         self.assertNotIn("rich_shared_struct_offsets", bundle["summary"]["local_suggestion"]["ai_reasons"])
 
+    def test_c99_float_math_tokens_and_shared_offset_priority(self) -> None:
+        nodes = {
+            "0x1000": {
+                "id": "0x1000", "name": "sub_1000", "hop": 0, "relation": "root",
+                "is_hub": False, "strings": [], "imports": [], "offsets": ["0x10", "0x18"], "globals": [],
+            },
+            "0x2000": {
+                "id": "0x2000", "name": "sub_2000", "hop": 1, "relation": "callee",
+                "is_hub": False, "strings": ["sqrtf"], "imports": [], "offsets": ["0x10", "0x18"], "globals": [],
+            },
+        }
+        # Add 10 filler nodes (>10 nodes total) where one filler touches a single-function offset 0x20
+        for i in range(10):
+            nid = f"0x{3000 + i:X}"
+            nodes[nid] = {
+                "id": nid, "name": f"sub_{3000 + i:X}", "hop": 2, "relation": "callee",
+                "is_hub": False, "strings": [], "imports": [],
+                "offsets": ["0x20"] if i == 0 else [], "globals": [],
+            }
+        bundle = sd.build_context_bundle("0x1000", nodes, [], max_hops=2, binary_name="native.exe")
+        domains = [r["domain"] for r in bundle["summary"]["top_roles"]]
+        self.assertIn("Math / Physics / Transform", domains)
+        # Multi-function shared offsets (+0x10, +0x18) must sort ahead of single-function +0x20
+        ordered_offs = [o["offset"] for o in bundle["summary"]["shared_offsets"]]
+        self.assertLess(ordered_offs.index("0x10"), ordered_offs.index("0x20"))
+        self.assertLess(ordered_offs.index("0x18"), ordered_offs.index("0x20"))
+
 
 class TestResourceBudgetsAndScopeSafety(unittest.TestCase):
     def tearDown(self) -> None:
