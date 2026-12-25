@@ -104,6 +104,10 @@ RELATION_WEIGHTS: Dict[str, float] = {
     "callee": 1.0,
     "lateral": 0.45,
     "caller": 0.35,
+    "data_bridge": 0.40,
+    "callback_ref": 0.65,
+    "vtable": 0.70,
+    "runtime_call": 0.90,
 }
 
 
@@ -1212,19 +1216,42 @@ def build_ai_prompt_pack(
         imps = n.get("imports", []) or []
         strs = n.get("strings", []) or []
         globs = n.get("globals", []) or []
+        rt_apis = n.get("runtime_apis", []) or []
+        rt_strs = n.get("runtime_strings", []) or []
+        rt_edge_cnt = int(n.get("runtime_edge_count", 0) or 0)
+        n_heat = float(n.get("action_heat", 0.0) or 0.0)
+        has_rt = (
+            rel == "runtime_call"
+            or bool(rt_apis)
+            or bool(rt_strs)
+            or rt_edge_cnt > 0
+        )
         has_named_sym = bool(nm and not is_unnamed_symbol(nm))
 
-        if not (imps or strs or globs or is_hub or has_named_sym or n_cliffs > 0):
+        if not (
+            imps or strs or globs or is_hub or has_named_sym
+            or n_cliffs > 0 or has_rt or n_heat >= 0.5
+        ):
             continue
 
         score = 0.0
-        if rel == "callee":
+        if rel in ("callee", "runtime_call", "vtable", "callback_ref"):
             score += 5.0
+        elif rel == "data_bridge":
+            score += 3.0
         elif rel == "caller":
             score += 1.0
-        score += sum(3.0 if score_landmark_text(i, is_api=True) else 0.5 for i in imps[:5])
+        all_imps = list(dict.fromkeys(list(imps) + list(rt_apis)))
+        score += sum(3.0 if score_landmark_text(i, is_api=True) else 0.5 for i in all_imps[:5])
         score += sum(3.0 if score_landmark_text(s) else 1.5 for s in strs[:3])
+        score += sum(3.0 if score_landmark_text(s) else 1.5 for s in rt_strs[:2])
         score += min(len(globs), 3) * 1.5
+        if has_rt:
+            score += 3.5
+        if n_heat >= 0.5:
+            score += 2.5
+        if n_cliffs > 0:
+            score += 1.5
         if has_named_sym and not is_runtime_plumbing(nm):
             score += 2.5
         if is_hub:
@@ -1233,6 +1260,10 @@ def build_ai_prompt_pack(
         tags: List[str] = []
         if rel:
             tags.append(rel)
+        if has_rt:
+            tags.append("RT")
+        if n_heat >= 0.5:
+            tags.append(f"HEAT:{n_heat:.1f}")
         if is_hub:
             tags.append(f"HUB:{caller_cnt}+ callers" if caller_cnt else "HUB")
         if icf_aliases > 0:
@@ -1242,10 +1273,16 @@ def build_ai_prompt_pack(
         tag_str = f" [{' | '.join(tags)}]" if tags else ""
 
         parts: List[str] = []
-        if imps:
-            parts.append("apis=" + ",".join(imps[:5]))
-        if strs:
-            parts.append("strs=" + " | ".join(f'"{s[:40]}"' for s in strs[:3]))
+        if all_imps:
+            parts.append("apis=" + ",".join(all_imps[:5]))
+        rt_str_set = set(rt_strs)
+        static_strs = [s for s in strs if s not in rt_str_set]
+        str_items = (
+            [f'"{s[:36]}"' for s in static_strs[:2]]
+            + [f'rt:"{s[:36]}"' for s in rt_strs[:2]]
+        )
+        if str_items:
+            parts.append("strs=" + " | ".join(str_items[:3]))
         if globs:
             parts.append("globals=" + ",".join(g.split(" (0x", 1)[0] for g in globs[:2]))
         detail = f": {'; '.join(parts)}" if parts else ""
@@ -1254,12 +1291,15 @@ def build_ai_prompt_pack(
     hop1_candidates.sort(key=lambda item: (-item[0], item[1]))
     hop1_lines = [line for _sc, line in hop1_candidates[:6]]
 
-    pseudo = (root_node.get("pseudocode") or "// Pseudocode unavailable").strip()
-    if len(pseudo) > max_pseudocode_chars:
-        pseudo = pseudo[:max_pseudocode_chars] + "\n// [truncated]"
-
     root_cliffs = int(root_node.get("indirect_cliffs", 0))
     root_sites = root_node.get("indirect_sites", []) or []
+    root_heat = float(root_node.get("action_heat", 0.0) or 0.0)
+    root_rt_edges = int(root_node.get("runtime_edge_count", 0) or 0)
+    bundle_rt_edges = sum(
+        1 for e in (bundle.get("edges") or []) if isinstance(e, dict) and e.get("type") == "runtime_call"
+    )
+    rt_edges_shown = root_rt_edges if root_rt_edges > 0 else bundle_rt_edges
+
     conf_line = (
         f"Local Confidence: {summary.get('confidence', 'unknown').upper()} | "
         f"Escalation Reasons: {', '.join(local_sug.get('ai_reasons', [])) or 'manual'}"
@@ -1267,38 +1307,92 @@ def build_ai_prompt_pack(
     if root_cliffs > 0:
         sites_note = f" ({', '.join(root_sites[:3])})" if root_sites else ""
         conf_line += f" | Indirect Cliffs: {root_cliffs}{sites_note}"
+    if root_heat > 0.0:
+        conf_line += f" | Action Heat: {root_heat:.2f}"
+    if rt_edges_shown > 0:
+        conf_line += f" | Runtime Edges: {rt_edges_shown}"
 
     thunk_meta = bundle.get("resolved_from_thunk")
     thunk_note = f" [via thunk {thunk_meta.get('name')} ({thunk_meta.get('id')})]" if isinstance(thunk_meta, dict) and thunk_meta.get("name") else ""
-    prompt_parts = [
-        f"Binary: {bundle.get('binary')} | Target: {root_node.get('name')} ({root_id}){thunk_note}",
-        conf_line,
-        "",
-        "Neighborhood Roles:",
-        *(roles_lines or ["- None"]),
-        "",
-        "Shared Struct Offsets:",
-        *(offset_lines or ["- None"]),
-    ]
-    if global_lines:
-        prompt_parts.extend([
+
+    def _assemble_prompt(
+        r_lines: List[str],
+        o_lines: List[str],
+        g_lines: List[str],
+        h_lines: List[str],
+        pseudo_body: str,
+    ) -> str:
+        parts = [
+            f"Binary: {bundle.get('binary')} | Target: {root_node.get('name')} ({root_id}){thunk_note}",
+            conf_line,
             "",
-            "Shared Globals:",
-            *global_lines,
+            "Neighborhood Roles:",
+            *(r_lines or ["- None"]),
+            "",
+            "Shared Struct Offsets:",
+            *(o_lines or ["- None"]),
+        ]
+        if g_lines:
+            parts.extend([
+                "",
+                "Shared Globals:",
+                *g_lines,
+            ])
+        parts.extend([
+            "",
+            "Informative Hop-1 Neighbors:",
+            *(h_lines or ["- None"]),
+            "",
+            "Root Pseudocode:",
+            "```c",
+            pseudo_body,
+            "```",
+            "",
+            'Respond ONLY with compact JSON: {"suggested_name": "snake_or_camel_name", "summary_comment": "1-sentence role", "struct_fields": {"0xOFF": "field_name"}}',
         ])
-    prompt_parts.extend([
-        "",
-        "Informative Hop-1 Neighbors:",
-        *(hop1_lines or ["- None"]),
-        "",
-        "Root Pseudocode:",
-        "```c",
-        pseudo,
-        "```",
-        "",
-        'Respond ONLY with compact JSON: {"suggested_name": "snake_or_camel_name", "summary_comment": "1-sentence role", "struct_fields": {"0xOFF": "field_name"}}',
-    ])
-    prompt_text = "\n".join(prompt_parts)
+        return "\n".join(parts)
+
+    raw_pseudo = (root_node.get("pseudocode") or "// Pseudocode unavailable").strip()
+    r_cur = list(roles_lines)
+    o_cur = list(offset_lines)
+    g_cur = list(global_lines)
+    h_cur = list(hop1_lines)
+
+    budget_chars = 2400
+    min_pseudo_reserve = min(max_pseudocode_chars, 240)
+    overhead = len(_assemble_prompt(r_cur, o_cur, g_cur, h_cur, ""))
+
+    # Trim lower-priority list entries only if section overhead would starve pseudocode/600-token budget
+    while overhead + min_pseudo_reserve > budget_chars:
+        if len(g_cur) > 2:
+            g_cur.pop()
+        elif len(o_cur) > 2:
+            o_cur.pop()
+        elif len(h_cur) > 3:
+            h_cur.pop()
+        elif len(g_cur) > 1:
+            g_cur.pop()
+        elif len(o_cur) > 1:
+            o_cur.pop()
+        elif len(h_cur) > 2:
+            h_cur.pop()
+        elif len(r_cur) > 2:
+            r_cur.pop()
+        else:
+            break
+        overhead = len(_assemble_prompt(r_cur, o_cur, g_cur, h_cur, ""))
+
+    avail_pseudo = max(0, budget_chars - overhead)
+    eff_pseudo_limit = min(max_pseudocode_chars, avail_pseudo)
+    pseudo = raw_pseudo
+    if len(pseudo) > eff_pseudo_limit:
+        trunc_marker = "\n// [truncated]"
+        if eff_pseudo_limit > len(trunc_marker) + 16:
+            pseudo = pseudo[:eff_pseudo_limit - len(trunc_marker)] + trunc_marker
+        else:
+            pseudo = pseudo[:eff_pseudo_limit]
+
+    prompt_text = _assemble_prompt(r_cur, o_cur, g_cur, h_cur, pseudo)
     est_tokens = max(1, len(prompt_text) // 4)
 
     return {
@@ -1336,6 +1430,34 @@ def _parse_ea_any(val: Any) -> int | None:
         return ea if ea > 0 else None
     except ValueError:
         return None
+
+
+def _parse_rva_any(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    s = str(val).strip()
+    if not s or s.startswith("-"):
+        return None
+    try:
+        rva = int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+        return rva if rva >= 0 else None
+    except ValueError:
+        return None
+
+
+_GLOBAL_EA_RE = re.compile(r"\((0x[0-9a-fA-F]+)\)")
+
+
+def _parse_global_ea(g_label: str) -> int | None:
+    """Parse `(0xHEX)` from a global label like `'g_State (0x18001234)'`."""
+    if not g_label:
+        return None
+    m = _GLOBAL_EA_RE.search(str(g_label))
+    if not m:
+        return None
+    return _parse_ea_any(m.group(1))
 
 
 def clear_symbol_overlay() -> None:
@@ -1624,6 +1746,265 @@ def _overlay_string(ea: int) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Pluggable Runtime Trace Overlay & Coverage/Watchpoint State (Stage 5)
+# ---------------------------------------------------------------------------
+_RUNTIME_STATE: Dict[str, Any] = {
+    "source": None,
+    "module": None,
+    "trace_image_base": 0,
+    "target_image_base": 0,
+    "edges_by_caller": {},    # ea_int -> List[Dict[str, Any]]
+    "apis_by_caller": {},     # ea_int -> List[Dict[str, Any]]
+    "strings_by_caller": {},  # ea_int -> List[str]
+}
+
+_COVERAGE_STATE: Dict[str, Any] = {
+    "action_heat": {},  # ea_int -> float
+    "watch_hits": [],   # List[Dict[str, Any]]
+}
+
+
+def clear_runtime_overlay() -> None:
+    """Unload any active runtime trace overlay."""
+    _RUNTIME_STATE["source"] = None
+    _RUNTIME_STATE["module"] = None
+    _RUNTIME_STATE["trace_image_base"] = 0
+    _RUNTIME_STATE["target_image_base"] = 0
+    _RUNTIME_STATE["edges_by_caller"] = {}
+    _RUNTIME_STATE["apis_by_caller"] = {}
+    _RUNTIME_STATE["strings_by_caller"] = {}
+
+
+def clear_coverage_diff() -> None:
+    """Clear any loaded differential action heat map."""
+    _COVERAGE_STATE["action_heat"] = {}
+
+
+def clear_watch_hits() -> None:
+    """Clear any loaded canary/watchpoint hit anchors."""
+    _COVERAGE_STATE["watch_hits"] = []
+
+
+def _rebase_runtime_addr(
+    rva_val: Any,
+    va_val: Any,
+    trace_base: int,
+    target_base: int,
+) -> int | None:
+    """Rebase a runtime trace RVA or VA onto `target_base` (or `trace_base`)."""
+    rva = _parse_rva_any(rva_val)
+    if rva is not None:
+        base = target_base if target_base else trace_base
+        addr = base + rva
+        return addr if addr > 0 else None
+    va = _parse_ea_any(va_val)
+    if va is not None:
+        if trace_base and target_base and trace_base != target_base:
+            rebased = (va - trace_base) + target_base
+            return rebased if rebased > 0 else None
+        return va
+    return None
+
+
+def _load_json_or_dict(source: str | Dict[str, Any]) -> Dict[str, Any]:
+    if isinstance(source, str):
+        with open(source, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    elif isinstance(source, dict):
+        data = source
+    else:
+        raise TypeError("source must be a JSON file path or dict")
+    if not isinstance(data, dict):
+        raise ValueError("JSON payload must be an object")
+    return data
+
+
+def load_runtime_overlay(
+    source: str | Dict[str, Any],
+    image_base: int = 0,
+) -> Dict[str, Any]:
+    """
+    Load a `six-degrees-runtime/v1` dynamic trace overlay (runtime edges,
+    resolved runtime APIs, decrypted runtime strings) and rebase to `image_base`.
+    """
+    data = _load_json_or_dict(source)
+    trace_base = _parse_ea_any(data.get("image_base")) or 0
+    target_base = int(image_base or 0)
+    eff_base = target_base if target_base else trace_base
+
+    edges_by_caller: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    seen_edges_cnt: Dict[Tuple[int, int], int] = {}
+    for item in data.get("runtime_edges", []) or []:
+        if not isinstance(item, dict):
+            continue
+        from_ea = _rebase_runtime_addr(item.get("from_rva"), item.get("from_va"), trace_base, target_base)
+        to_ea = _rebase_runtime_addr(item.get("to_rva"), item.get("to_va"), trace_base, target_base)
+        if not from_ea or not to_ea or from_ea == to_ea:
+            continue
+        cnt = int(item.get("count", 1) or 1)
+        key = (from_ea, to_ea)
+        seen_edges_cnt[key] = seen_edges_cnt.get(key, 0) + cnt
+    for (from_ea, to_ea), cnt in seen_edges_cnt.items():
+        edges_by_caller[from_ea].append({"to_ea": to_ea, "count": cnt})
+
+    apis_by_caller: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    apis_loaded = 0
+    for item in data.get("runtime_apis", []) or []:
+        if not isinstance(item, dict):
+            continue
+        caller_ea = _rebase_runtime_addr(item.get("caller_rva"), item.get("caller_va"), trace_base, target_base)
+        api_name = str(item.get("api") or "").strip()
+        if not caller_ea or not api_name:
+            continue
+        cnt = int(item.get("count", 1) or 1)
+        apis_by_caller[caller_ea].append({"api": api_name, "count": cnt})
+        apis_loaded += 1
+
+    strings_by_caller: Dict[int, List[str]] = defaultdict(list)
+    strings_loaded = 0
+    for item in data.get("runtime_strings", []) or []:
+        if not isinstance(item, dict):
+            continue
+        caller_ea = _rebase_runtime_addr(item.get("caller_rva"), item.get("caller_va"), trace_base, target_base)
+        raw_val = item.get("value") if item.get("value") is not None else item.get("string")
+        val_str = str(raw_val).strip()[:160] if raw_val is not None else ""
+        if not caller_ea or not val_str:
+            continue
+        if val_str not in strings_by_caller[caller_ea]:
+            strings_by_caller[caller_ea].append(val_str)
+            strings_loaded += 1
+
+    src_label = source if isinstance(source, str) else str(data.get("source") or "inline")
+    _RUNTIME_STATE["source"] = src_label
+    _RUNTIME_STATE["module"] = data.get("module")
+    _RUNTIME_STATE["trace_image_base"] = trace_base
+    _RUNTIME_STATE["target_image_base"] = target_base
+    _RUNTIME_STATE["edges_by_caller"] = dict(edges_by_caller)
+    _RUNTIME_STATE["apis_by_caller"] = dict(apis_by_caller)
+    _RUNTIME_STATE["strings_by_caller"] = dict(strings_by_caller)
+
+    edges_loaded = sum(len(v) for v in edges_by_caller.values())
+    return {
+        "schema": "six-degrees-runtime/v1",
+        "source": src_label,
+        "module": _RUNTIME_STATE["module"],
+        "image_base": f"0x{eff_base:X}",
+        "edges_loaded": edges_loaded,
+        "apis_loaded": apis_loaded,
+        "strings_loaded": strings_loaded,
+    }
+
+
+def _parse_coverage_rvas(
+    payload: Dict[str, Any],
+    image_base: int = 0,
+) -> Tuple[Dict[int, float], bool]:
+    payload_base = _parse_ea_any(payload.get("image_base")) or 0
+    eff_base = int(image_base or 0) or payload_base
+    raw_rvas = payload.get("rvas")
+    out: Dict[int, float] = {}
+    if isinstance(raw_rvas, dict):
+        for k, v in raw_rvas.items():
+            rva = _parse_rva_any(k)
+            if rva is None:
+                continue
+            ea = eff_base + rva
+            if ea > 0:
+                out[ea] = float(v)
+        return out, True
+    if isinstance(raw_rvas, list):
+        for k in raw_rvas:
+            rva = _parse_rva_any(k)
+            if rva is None:
+                continue
+            ea = eff_base + rva
+            if ea > 0:
+                out[ea] = 1.0
+        return out, False
+    return out, False
+
+
+def load_coverage_diff(
+    baseline: str | Dict[str, Any],
+    action: str | Dict[str, Any],
+    image_base: int = 0,
+) -> Dict[int, float]:
+    """
+    Compute differential action heat in `[0.0, 1.0]` from baseline vs action
+    coverage traces and store it for k-hop node annotation.
+    """
+    base_data = _load_json_or_dict(baseline)
+    act_data = _load_json_or_dict(action)
+    base_map, base_counts = _parse_coverage_rvas(base_data, image_base=image_base)
+    act_map, act_counts = _parse_coverage_rvas(act_data, image_base=image_base)
+    both_counts = base_counts and act_counts
+
+    heat: Dict[int, float] = {}
+    for ea in set(base_map.keys()) | set(act_map.keys()):
+        in_base = ea in base_map
+        in_act = ea in act_map
+        if in_act and not in_base:
+            heat[ea] = 1.0
+        elif in_base and not in_act:
+            heat[ea] = 0.0
+        elif both_counts and act_map[ea] > base_map[ea]:
+            a = act_map[ea]
+            b = base_map[ea]
+            val = round((a - b) / (a + b), 3) if (a + b) > 0 else 0.0
+            heat[ea] = max(0.0, min(1.0, val))
+        else:
+            heat[ea] = 0.0
+
+    _COVERAGE_STATE["action_heat"] = heat
+    return dict(heat)
+
+
+def load_watch_hits(
+    source: str | Dict[str, Any] | List[Dict[str, Any]],
+    image_base: int = 0,
+) -> List[Dict[str, Any]]:
+    """
+    Load hardware watchpoint / canary hit records as 0-hop hunt anchors,
+    rebasing `func_rva` / `func_va` onto `image_base`.
+    """
+    if isinstance(source, str):
+        with open(source, "r", encoding="utf-8") as fh:
+            raw_data = json.load(fh)
+    elif isinstance(source, (dict, list)):
+        raw_data = source
+    else:
+        raise TypeError("source must be a JSON file path, dict, or list of dicts")
+
+    items = [raw_data] if isinstance(raw_data, dict) else list(raw_data)
+    target_base = int(image_base or 0)
+    normalized: List[Dict[str, Any]] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        payload_base = _parse_ea_any(item.get("image_base")) or 0
+        default_label = str(item.get("label") or "watch")
+        hits = item.get("hits") if isinstance(item.get("hits"), list) else [item]
+        for h in hits:
+            if not isinstance(h, dict):
+                continue
+            rva_val = h.get("func_rva") if h.get("func_rva") is not None else h.get("rva")
+            va_val = h.get("func_va") if h.get("func_va") is not None else h.get("va")
+            ea = _rebase_runtime_addr(rva_val, va_val, payload_base, target_base)
+            if not ea:
+                continue
+            normalized.append({
+                "ea": ea,
+                "label": str(h.get("label") or default_label),
+                "access": str(h.get("access") or "access"),
+                "address": str(h.get("address") or ""),
+            })
+
+    _COVERAGE_STATE["watch_hits"] = normalized
+    return list(normalized)
+
+
+# ---------------------------------------------------------------------------
 # Disassembler-Agnostic BinaryBackend Protocol & Graph Algorithms
 # ---------------------------------------------------------------------------
 @runtime_checkable
@@ -1656,6 +2037,12 @@ def _extract_khop_graph(
     skip_crt: bool = True,
     adaptive_max_hops: int = 3,
     max_icf_aliases: int = 3,
+    data_bridge_max_xrefs: int = 0,
+    get_global_accessors_fn: Callable[[int, int], List[int]] | None = None,
+    follow_callbacks: bool = False,
+    follow_vtable_targets: bool = False,
+    max_vtable_targets: int = 4,
+    resolve_vtable_fn: Callable[[int, Dict[str, Any], str, int], List[Tuple[int, str]]] | None = None,
 ) -> Dict[str, Any]:
     """
     Disassembler-agnostic k-hop BFS with hub boundary-stopping and relation tracking.
@@ -1686,7 +2073,36 @@ def _extract_khop_graph(
             if hop > 0 and skip_crt and is_crt_boilerplate(cur_name):
                 continue
 
-            facts = get_facts_fn(cur_ea, hop == 0)
+            facts = dict(get_facts_fn(cur_ea, hop == 0))
+            facts["imports"] = list(facts.get("imports", []))
+            facts["import_xrefs"] = dict(facts.get("import_xrefs") or {})
+            facts["strings"] = list(facts.get("strings", []))
+
+            # Merge runtime overlay APIs, strings, and edge counts for cur_ea
+            rt_api_recs = _RUNTIME_STATE["apis_by_caller"].get(cur_ea, [])
+            rt_apis: List[str] = []
+            for rec in rt_api_recs:
+                api_name = rec["api"]
+                if api_name not in rt_apis:
+                    rt_apis.append(api_name)
+                if api_name not in facts["imports"]:
+                    facts["imports"].append(api_name)
+                facts["import_xrefs"].setdefault(api_name, 1)
+
+            rt_str_raw = _RUNTIME_STATE["strings_by_caller"].get(cur_ea, [])
+            rt_strings: List[str] = []
+            for s in rt_str_raw:
+                if is_plausible_string(s):
+                    if s not in rt_strings:
+                        rt_strings.append(s)
+                    if s not in facts["strings"]:
+                        facts["strings"].append(s)
+
+            rt_edges = _RUNTIME_STATE["edges_by_caller"].get(cur_ea, [])
+            facts["runtime_apis"] = rt_apis
+            facts["runtime_strings"] = rt_strings
+            facts["runtime_edge_count"] = len(rt_edges)
+
             caller_count = int(facts.get("caller_count", len(facts.get("callers", []))))
             icf_aliases = int(facts.get("icf_aliases", 0))
             is_hub = bool(
@@ -1741,6 +2157,110 @@ def _extract_khop_graph(
                         if p_ea not in visited:
                             target_list.append((p_ea, hop + 1, _next_relation(relation, "caller")))
 
+                # 5.1a Low-fan-in shared global bridges (opt-in)
+                if data_bridge_max_xrefs > 0 and get_global_accessors_fn is not None:
+                    eff_cap = min(int(data_bridge_max_xrefs), GLOBAL_UBIQUITY_XREFS - 1)
+                    g_xref_map = facts.get("global_xrefs") or {}
+                    g_ea_map = facts.get("global_eas") or {}
+                    for g_label in facts.get("globals", []) or []:
+                        xref_cnt = int(g_xref_map.get(g_label, 0))
+                        if xref_cnt >= GLOBAL_UBIQUITY_XREFS or (xref_cnt > eff_cap and xref_cnt > 0):
+                            continue
+                        g_ea = _parse_ea_any(g_ea_map.get(g_label)) or _parse_global_ea(g_label)
+                        if not g_ea:
+                            continue
+                        accessors = list(get_global_accessors_fn(g_ea, eff_cap + 1) or [])
+                        if len(accessors) > eff_cap:
+                            continue
+                        for peer_ea in accessors:
+                            if not peer_ea or peer_ea == cur_ea:
+                                continue
+                            peer_name = get_name_fn(peer_ea) or f"sub_{peer_ea:X}"
+                            if skip_crt and is_crt_boilerplate(peer_name):
+                                continue
+                            if (cur_ea, peer_ea, "data_bridge") not in seen_edges:
+                                seen_edges.add((cur_ea, peer_ea, "data_bridge"))
+                                edges.append({
+                                    "from": f"0x{cur_ea:X}",
+                                    "to": f"0x{peer_ea:X}",
+                                    "type": "data_bridge",
+                                    "via_global": g_label,
+                                })
+                            if peer_ea not in visited:
+                                target_list.append((peer_ea, hop + 1, "data_bridge"))
+
+                # 5.1b Callback & data-ref cliff bridging (opt-in)
+                if follow_callbacks:
+                    for raw_cb in facts.get("callback_targets", []) or []:
+                        cb_ea = raw_cb if isinstance(raw_cb, int) else _parse_ea_any(raw_cb)
+                        if not cb_ea or cb_ea == cur_ea:
+                            continue
+                        cb_name = get_name_fn(cb_ea) or f"sub_{cb_ea:X}"
+                        if skip_crt and is_crt_boilerplate(cb_name):
+                            continue
+                        if (cur_ea, cb_ea, "callback_ref") not in seen_edges:
+                            seen_edges.add((cur_ea, cb_ea, "callback_ref"))
+                            edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{cb_ea:X}", "type": "callback_ref"})
+                        if cb_ea not in visited:
+                            target_list.append((cb_ea, hop + 1, "callback_ref"))
+
+                # 5.1c ABI-aware vtable slot bridging (opt-in)
+                if follow_vtable_targets and resolve_vtable_fn is not None:
+                    cap = max(1, int(max_vtable_targets))
+                    active_prof = get_active_abi_profile()
+                    for slot_off in facts.get("vtable_slots", []) or []:
+                        off_val = parse_offset_value(str(slot_off))
+                        if off_val is None:
+                            continue
+                        slot_info = vtable_slot_index(off_val, profile=active_prof)
+                        targets = list(
+                            resolve_vtable_fn(
+                                cur_ea,
+                                {"offset": slot_off, "offset_int": off_val, **slot_info},
+                                active_prof,
+                                cap,
+                            )
+                            or []
+                        )[:cap]
+                        for t_ea, conf_tag in targets:
+                            if not t_ea or t_ea == cur_ea:
+                                continue
+                            t_name = get_name_fn(t_ea) or f"sub_{t_ea:X}"
+                            if skip_crt and is_crt_boilerplate(t_name):
+                                continue
+                            effective_conf = conf_tag or slot_info.get("confidence", "heuristic_slot")
+                            if (cur_ea, t_ea, "vtable") not in seen_edges:
+                                seen_edges.add((cur_ea, t_ea, "vtable"))
+                                edges.append({
+                                    "from": f"0x{cur_ea:X}",
+                                    "to": f"0x{t_ea:X}",
+                                    "type": "vtable",
+                                    "confidence": effective_conf,
+                                    "slot_offset": slot_off,
+                                })
+                            if t_ea not in visited:
+                                target_list.append((t_ea, hop + 1, "vtable"))
+
+                # 5.2b Unified static + runtime trace BFS edges
+                for rt_e in rt_edges:
+                    to_ea = rt_e["to_ea"]
+                    cnt = int(rt_e.get("count", 1) or 1)
+                    if not to_ea or to_ea == cur_ea:
+                        continue
+                    to_name = get_name_fn(to_ea) or f"sub_{to_ea:X}"
+                    if skip_crt and is_crt_boilerplate(to_name):
+                        continue
+                    if (cur_ea, to_ea, "runtime_call") not in seen_edges:
+                        seen_edges.add((cur_ea, to_ea, "runtime_call"))
+                        edges.append({
+                            "from": f"0x{cur_ea:X}",
+                            "to": f"0x{to_ea:X}",
+                            "type": "runtime_call",
+                            "count": cnt,
+                        })
+                    if to_ea not in visited:
+                        target_list.append((to_ea, hop + 1, "runtime_call"))
+
     def _build_nodes_map() -> Dict[str, Dict[str, Any]]:
         return {
             f["id"]: {
@@ -1760,6 +2280,10 @@ def _extract_khop_graph(
                 "vtable_slots": list(f.get("vtable_slots", [])),
                 "globals": f.get("globals", []),
                 "global_xrefs": dict(f.get("global_xrefs", {})),
+                "action_heat": round(float(_COVERAGE_STATE["action_heat"].get(f["ea"], 0.0)), 3),
+                "runtime_apis": list(f.get("runtime_apis", [])),
+                "runtime_strings": list(f.get("runtime_strings", [])),
+                "runtime_edge_count": int(f.get("runtime_edge_count", 0)),
                 "pseudocode": f["pseudocode"],
             }
             for f in visited.values()
@@ -1840,6 +2364,10 @@ def extract_khop(
     backend: BinaryBackend,
     root_ea: int,
     follow_root_thunk: bool = True,
+    data_bridge_max_xrefs: int = 0,
+    follow_callbacks: bool = False,
+    follow_vtable_targets: bool = False,
+    max_vtable_targets: int = 4,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -1851,12 +2379,24 @@ def extract_khop(
     thunk_info: Dict[str, str] | None = None
     if follow_root_thunk:
         start_ea, thunk_info = _resolve_root_thunk(backend, start_ea)
+    if "get_global_accessors_fn" not in kwargs:
+        ga_fn = getattr(backend, "global_accessors", None)
+        if callable(ga_fn):
+            kwargs["get_global_accessors_fn"] = ga_fn
+    if "resolve_vtable_fn" not in kwargs:
+        rv_fn = getattr(backend, "resolve_vtable_targets", None)
+        if callable(rv_fn):
+            kwargs["resolve_vtable_fn"] = rv_fn
     bin_name = backend.binary_name() or "binary"
     bundle = _extract_khop_graph(
         root_ea=start_ea,
         get_facts_fn=lambda ea, inc_pseudo: backend.function_facts(ea, include_pseudocode=inc_pseudo),
         get_name_fn=backend.display_name,
         binary_name=bin_name,
+        data_bridge_max_xrefs=data_bridge_max_xrefs,
+        follow_callbacks=follow_callbacks,
+        follow_vtable_targets=follow_vtable_targets,
+        max_vtable_targets=max_vtable_targets,
         **kwargs,
     )
     if thunk_info:
@@ -2226,6 +2766,36 @@ def hunt_keyword_neighborhood(
         kw, _exact = _match_keywords(text, kw_list)
         return kw
 
+    # 0a. Watchpoint / canary hits take highest priority as 0-hop anchors
+    for wh in _COVERAGE_STATE["watch_hits"]:
+        if len(anchors) >= max_anchors:
+            break
+        ea = wh["ea"]
+        if ea in seen_anchor_ea or backend.function_start(ea) is None:
+            continue
+        label = wh.get("label", "watch")
+        access = wh.get("access", "")
+        hit_kw = _matches(label) or _matches(access)
+        if not hit_kw:
+            if "watch" in kw_list:
+                hit_kw = "watch"
+            elif "canary" in kw_list:
+                hit_kw = "canary"
+        if not hit_kw:
+            continue
+        seen_anchor_ea.add(ea)
+        addr_note = f" @ {wh['address']}" if wh.get("address") else ""
+        anc_label_str = f"{label} ({access}{addr_note})".strip()
+        anchors.append({
+            "ea": f"0x{ea:X}",
+            "ea_int": ea,
+            "kind": "watch_hit",
+            "label": anc_label_str[:80],
+            "matched_keyword": hit_kw,
+            "xref_count": 1,
+            "weight": 1.35,
+        })
+
     # 0. Search & rank overlay methods & string literals first if loaded
     if _OVERLAY_STATE["symbols"] or _OVERLAY_STATE["strings"]:
         ranked_overlay = _select_overlay_keyword_matches(
@@ -2333,6 +2903,8 @@ def hunt_keyword_neighborhood(
 
         if anc["kind"] == "overlay_method":
             best_contrib[(anc_ea, anc_label)] = (base_w, f"{anc_label} (0-hop direct)")
+        elif anc["kind"] == "watch_hit":
+            best_contrib[(anc_ea, anc_label)] = (base_w, f"{anc_label} (0-hop watch_hit)")
 
         frontier: List[Tuple[int, int, str]] = [(anc_ea, 0, anc_label)]
         visited: Set[int] = {anc_ea}

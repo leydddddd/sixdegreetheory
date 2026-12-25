@@ -26,6 +26,8 @@ def make_callbacks(
             "vtable_slots": list(g.get("vtable_slots", [])),
             "globals": list(g.get("globals", [])),
             "global_xrefs": dict(g.get("global_xrefs", {})),
+            "global_eas": dict(g.get("global_eas", {})),
+            "callback_targets": list(g.get("callback_targets", [])),
             "callers": list(g.get("callers", [])),
             "callees": list(g.get("callees", [])),
             "callee_edge_types": dict(g.get("callee_edge_types", {})),
@@ -53,6 +55,8 @@ class FakeBackend:
         xref_counts: Dict[int, int] | None = None,
         string_callers: Dict[int, List[int]] | None = None,
         strings_cache_ready: bool = True,
+        global_accessors: Dict[int, List[int]] | None = None,
+        vtable_targets: Dict[Tuple[int, str], List[Tuple[int, str]]] | None = None,
     ) -> None:
         self._graph = graph
         self._binary_name = binary_name
@@ -63,6 +67,8 @@ class FakeBackend:
         self._xref_counts = dict(xref_counts or {})
         self._string_callers = dict(string_callers or {})
         self._strings_cache_ready = strings_cache_ready
+        self._global_accessors = {int(k): list(v) for k, v in (global_accessors or {}).items()}
+        self._vtable_targets = {tuple(k): list(v) for k, v in (vtable_targets or {}).items()}
         self._get_facts, self._get_name = make_callbacks(graph)
 
     def binary_name(self) -> str:
@@ -129,3 +135,20 @@ class FakeBackend:
 
     def strings_cache_ready(self) -> bool:
         return self._strings_cache_ready
+
+    def global_accessors(self, global_ea: int, limit: int) -> List[int]:
+        return list(self._global_accessors.get(int(global_ea), []))[:limit]
+
+    def resolve_vtable_targets(
+        self,
+        func_ea: int,
+        slot: Dict[str, Any],
+        profile: str,
+        limit: int,
+    ) -> List[Tuple[int, str]]:
+        slot_off = str(slot.get("offset", ""))
+        targets = self._vtable_targets.get((int(func_ea), slot_off))
+        if targets is None and slot.get("offset_int") is not None:
+            norm_off = f"0x{int(slot['offset_int']):X}"
+            targets = self._vtable_targets.get((int(func_ea), norm_off))
+        return list(targets or [])[:limit]
