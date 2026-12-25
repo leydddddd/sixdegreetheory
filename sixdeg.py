@@ -241,16 +241,31 @@ def _prepare_ida_session_options(
     overlay: str | None = None,
     domain_pack: str | None = None,
     abi: str | None = None,
+    runtime_trace: str | None = None,
+    coverage_baseline: str | None = None,
+    coverage_action: str | None = None,
+    watch_hits: str | None = None,
 ) -> None:
+    import six_degrees_core as core
+
+    img_base = _ida_imagebase()
     if overlay:
-        sd_ida.load_symbol_overlay(overlay, image_base=_ida_imagebase())
+        sd_ida.load_symbol_overlay(overlay, image_base=img_base)
     if domain_pack:
         sd_ida.load_domain_pack(domain_pack)
     if abi:
         sd_ida.set_active_abi_profile(abi)
+    if runtime_trace:
+        core.load_runtime_overlay(runtime_trace, image_base=img_base)
+    if coverage_baseline and coverage_action:
+        core.load_coverage_diff(coverage_baseline, coverage_action, image_base=img_base)
+    if watch_hits:
+        core.load_watch_hits(watch_hits, image_base=img_base)
 
 
 def _cleanup_ida_session_options(sd_ida: Any) -> None:
+    import six_degrees_core as core
+
     for fn_name in ("clear_symbol_overlay", "reset_domain_packs", "reset_abi_profiles"):
         fn = getattr(sd_ida, fn_name, None)
         if callable(fn):
@@ -258,6 +273,9 @@ def _cleanup_ida_session_options(sd_ida: Any) -> None:
                 fn()
             except Exception:
                 pass
+    core.clear_runtime_overlay()
+    core.clear_coverage_diff()
+    core.clear_watch_hits()
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +450,8 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
                     core.load_symbol_overlay(args.overlay, image_base=backend.image_base())
                 if args.domain_pack:
                     core.load_domain_pack(args.domain_pack)
+                if getattr(args, "watch_hits", None):
+                    core.load_watch_hits(args.watch_hits, image_base=backend.image_base())
                 res = core.hunt_keyword_neighborhood(
                     backend,
                     keywords=args.keywords,
@@ -441,6 +461,7 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
             finally:
                 core.clear_symbol_overlay()
                 core.reset_domain_packs()
+                core.clear_watch_hits()
 
         if args.out:
             _write_json_file(args.out, res)
@@ -459,7 +480,12 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
 
     with open_ida_headless(args.binary, ida_dir=args.ida_dir, save_idb=args.save_idb) as (sd_ida, _dir):
         try:
-            _prepare_ida_session_options(sd_ida, overlay=args.overlay, domain_pack=args.domain_pack)
+            _prepare_ida_session_options(
+                sd_ida,
+                overlay=args.overlay,
+                domain_pack=args.domain_pack,
+                watch_hits=getattr(args, "watch_hits", None),
+            )
             res = sd_ida.hunt_keyword_neighborhood_from_ida(
                 args.keywords,
                 top_functions=args.top,
@@ -533,6 +559,13 @@ def _cmd_context(args: argparse.Namespace) -> int:
                     "abi": args.abi,
                     "max_hops": args.max_hops,
                     "max_nodes": args.max_nodes,
+                    "runtime_trace": getattr(args, "runtime_trace", None),
+                    "coverage_baseline": getattr(args, "coverage_baseline", None),
+                    "coverage_action": getattr(args, "coverage_action", None),
+                    "data_bridge_max_xrefs": getattr(args, "data_bridge", 0),
+                    "follow_callbacks": getattr(args, "follow_callbacks", False),
+                    "follow_vtable_targets": getattr(args, "follow_vtable", False),
+                    "max_vtable_targets": getattr(args, "max_vtable_targets", 4),
                 },
             )
             bundles_s.append(resp["data"])
@@ -612,6 +645,22 @@ def _cmd_context(args: argparse.Namespace) -> int:
                     core.load_domain_pack(args.domain_pack)
                 if args.abi:
                     core.set_active_abi_profile(args.abi)
+                if getattr(args, "runtime_trace", None):
+                    core.load_runtime_overlay(args.runtime_trace, image_base=backend.image_base())
+                if getattr(args, "coverage_baseline", None) and getattr(args, "coverage_action", None):
+                    core.load_coverage_diff(
+                        args.coverage_baseline,
+                        args.coverage_action,
+                        image_base=backend.image_base(),
+                    )
+                extra_s5_g: Dict[str, Any] = {}
+                if getattr(args, "data_bridge", 0) > 0:
+                    extra_s5_g["data_bridge_max_xrefs"] = int(args.data_bridge)
+                if getattr(args, "follow_callbacks", False):
+                    extra_s5_g["follow_callbacks"] = True
+                if getattr(args, "follow_vtable", False):
+                    extra_s5_g["follow_vtable_targets"] = True
+                    extra_s5_g["max_vtable_targets"] = int(getattr(args, "max_vtable_targets", 4))
                 for raw_r in raw_roots_g:
                     ea = sd_ghidra.resolve_ghidra_root_ea(backend, raw_r)
                     bundle = core.extract_khop(
@@ -619,6 +668,7 @@ def _cmd_context(args: argparse.Namespace) -> int:
                         ea,
                         max_hops=args.max_hops,
                         max_nodes=args.max_nodes,
+                        **extra_s5_g,
                     )
                     bundles_g.append(bundle)
                     if args.packet:
@@ -631,6 +681,8 @@ def _cmd_context(args: argparse.Namespace) -> int:
                 core.clear_symbol_overlay()
                 core.reset_domain_packs()
                 core.reset_abi_profiles()
+                core.clear_runtime_overlay()
+                core.clear_coverage_diff()
 
         if args.out:
             if os.path.isdir(args.out):
@@ -672,13 +724,25 @@ def _cmd_context(args: argparse.Namespace) -> int:
                 overlay=args.overlay,
                 domain_pack=args.domain_pack,
                 abi=args.abi,
+                runtime_trace=getattr(args, "runtime_trace", None),
+                coverage_baseline=getattr(args, "coverage_baseline", None),
+                coverage_action=getattr(args, "coverage_action", None),
             )
+            extra_s5: Dict[str, Any] = {}
+            if getattr(args, "data_bridge", 0) > 0:
+                extra_s5["data_bridge_max_xrefs"] = int(args.data_bridge)
+            if getattr(args, "follow_callbacks", False):
+                extra_s5["follow_callbacks"] = True
+            if getattr(args, "follow_vtable", False):
+                extra_s5["follow_vtable_targets"] = True
+                extra_s5["max_vtable_targets"] = int(getattr(args, "max_vtable_targets", 4))
             for raw_r in raw_roots:
                 ea = _resolve_ida_root_ea(sd_ida, raw_r)
                 bundle = sd_ida.extract_khop_from_ida(
                     ea,
                     max_hops=args.max_hops,
                     max_nodes=args.max_nodes,
+                    **extra_s5,
                 )
                 bundles.append(bundle)
                 if args.packet:
@@ -935,6 +999,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
     p_hunt.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
     p_hunt.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
+    p_hunt.add_argument("--watch-hits", default=None, help="Optional canary/memory-watch JSON for 0-hop watch_hit anchors.")
     p_hunt.add_argument("--server", default=None, help="Warm sixdeg web URL (e.g. http://127.0.0.1:8765) to avoid cold DB boot.")
     p_hunt.set_defaults(func=_cmd_hunt)
 
@@ -956,6 +1021,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
     p_ctx.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
     p_ctx.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
+    p_ctx.add_argument("--runtime-trace", default=None, help="Optional six-degrees-runtime/v1 trace JSON overlay.")
+    p_ctx.add_argument("--coverage-baseline", default=None, help="Baseline coverage JSON for differential action_heat.")
+    p_ctx.add_argument("--coverage-action", default=None, help="Action coverage JSON for differential action_heat.")
+    p_ctx.add_argument("--data-bridge", type=int, default=0, help="Enable low-fan-in shared-global data_bridge edges (max xrefs, e.g. 12).")
+    p_ctx.add_argument("--follow-callbacks", action="store_true", help="Follow non-call callback_ref function-pointer registrations.")
+    p_ctx.add_argument("--follow-vtable", action="store_true", help="Follow ABI-aware vtable slot targets (capped by --max-vtable-targets).")
+    p_ctx.add_argument("--max-vtable-targets", type=int, default=4, help="Maximum vtable targets per slot (default: 4).")
     p_ctx.add_argument("--server", default=None, help="Warm sixdeg web URL (e.g. http://127.0.0.1:8765) to avoid cold DB boot.")
     p_ctx.set_defaults(func=_cmd_context)
 

@@ -268,6 +268,8 @@ def _ida_extract_function_facts(
     import_xrefs: Dict[str, int] = {}
     globals_touched: Set[str] = set()
     global_xrefs: Dict[str, int] = {}
+    global_eas: Dict[str, int] = {}
+    callback_targets: Set[int] = set()
     callees: Set[int] = set()
     callee_edge_types: Dict[int, str] = {}
     callers: Set[int] = set()
@@ -343,10 +345,21 @@ def _ida_extract_function_facts(
                         gname = _ida_display_name(target)
                         glabel = f"{gname} (0x{target:X})"
                         globals_touched.add(glabel)
+                        global_eas[glabel] = int(target)
                         if glabel not in global_xrefs:
                             global_xrefs[glabel] = _ida_count_xrefs_capped(
                                 target, cap=GLOBAL_UBIQUITY_XREFS + 1
                             )
+                    else:
+                        cb_fn = ida_funcs.get_func(target)
+                        if (
+                            cb_fn
+                            and cb_fn.start_ea == target
+                            and target != func.start_ea
+                            and not _ida_is_import(target)
+                            and not _ida_is_thunk_to_import(cb_fn)
+                        ):
+                            callback_targets.add(cb_fn.start_ea)
 
             if call_kind in ("indirect_mem", "indirect_reg") and not resolved_here:
                 indirect_cliffs += 1
@@ -384,6 +397,8 @@ def _ida_extract_function_facts(
         "vtable_slots": trimmed["vtable_slots"],
         "globals": trimmed["globals"],
         "global_xrefs": trimmed["global_xrefs"],
+        "global_eas": {g: global_eas[g] for g in trimmed["globals"] if g in global_eas},
+        "callback_targets": sorted(callback_targets),
         "callers": sorted(callers),
         "callees": sorted(callees),
         "callee_edge_types": {k: callee_edge_types.get(k, "calls") for k in callees},
@@ -533,6 +548,33 @@ class IdaBackend:
         except Exception:
             return False
 
+    def global_accessors(self, global_ea: int, limit: int) -> List[int]:
+        accessors: List[int] = []
+        seen_a: Set[int] = set()
+        for xr in iter_capped(idautils.XrefsTo(global_ea, 0), BUDGETS["max_xrefs_inspect"]):
+            fn = ida_funcs.get_func(xr.frm)
+            if not fn or fn.start_ea in seen_a:
+                continue
+            fname = ida_name.get_ea_name(fn.start_ea) or f"sub_{fn.start_ea:X}"
+            if is_crt_boilerplate(fname):
+                continue
+            seen_a.add(fn.start_ea)
+            accessors.append(fn.start_ea)
+            if len(accessors) >= limit:
+                break
+        return accessors
+
+    def resolve_vtable_targets(
+        self,
+        func_ea: int,
+        slot: Dict[str, Any],
+        profile: str,
+        limit: int,
+    ) -> List[Tuple[int, str]]:
+        # Conservative static resolution: only return verified function pointers
+        # from referenced vtable-like data blocks if statically resolvable.
+        return []
+
 
 def extract_khop_from_ida(
     root_ea: int,
@@ -541,6 +583,10 @@ def extract_khop_from_ida(
     max_hub_callers: int = 60,
     skip_crt: bool = True,
     adaptive_max_hops: int = 3,
+    data_bridge_max_xrefs: int = 0,
+    follow_callbacks: bool = False,
+    follow_vtable_targets: bool = False,
+    max_vtable_targets: int = 4,
 ) -> Dict[str, Any]:
     """
     BFS up to max_hops around root_ea inside IDA Pro.
@@ -555,6 +601,10 @@ def extract_khop_from_ida(
         max_hub_callers=max_hub_callers,
         skip_crt=skip_crt,
         adaptive_max_hops=adaptive_max_hops,
+        data_bridge_max_xrefs=data_bridge_max_xrefs,
+        follow_callbacks=follow_callbacks,
+        follow_vtable_targets=follow_vtable_targets,
+        max_vtable_targets=max_vtable_targets,
     )
 
 

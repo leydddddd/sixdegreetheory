@@ -465,6 +465,143 @@ class TestStage5RuntimeOverlayAndCoverage(unittest.TestCase):
         self.assertIn("Shared Globals:", prompt)
         self.assertIn("v0 = *(int *)(a1 + 0x20)", prompt)
 
+    def test_cli_and_web_stage5_flags_end_to_end(self) -> None:
+        import contextlib
+        import io
+        import threading
+        import urllib.request
+        from unittest import mock
+
+        import six_degrees_ghidra as sd_ghidra
+        import six_degrees_web as sd_web
+        import sixdeg
+
+        graph = {
+            0x180001000: {
+                "name": "sub_180001000",
+                "callees": [],
+                "callers": [],
+                "indirect_cliffs": 1,
+                "callback_targets": [0x180003000],
+                "globals": ["g_EventBus (0x18009000)"],
+                "global_xrefs": {"g_EventBus (0x18009000)": 2},
+                "global_eas": {"g_EventBus (0x18009000)": 0x18009000},
+                "pseudocode": "void sub_180001000() {}",
+            },
+            0x180002000: {
+                "name": "sub_180002000",
+                "callees": [],
+                "callers": [],
+                "strings": ["battle_hit_applied"],
+            },
+            0x180003000: {
+                "name": "sub_180003000",
+                "callees": [],
+                "callers": [],
+                "strings": ["callback_registered"],
+            },
+            0x180004000: {
+                "name": "sub_180004000",
+                "callees": [],
+                "callers": [],
+                "globals": ["g_EventBus (0x18009000)"],
+                "global_xrefs": {"g_EventBus (0x18009000)": 2},
+            },
+        }
+        fake = FakeBackend(
+            graph=graph,
+            binary_name="GameAssembly.dll",
+            global_accessors={0x18009000: [0x180001000, 0x180004000]},
+        )
+        fake.image_base = lambda: 0x180000000  # type: ignore[attr-defined]
+
+        @contextlib.contextmanager
+        def _fake_open_ghidra(binary_path: str, ghidra_dir=None, project_dir=None, project_name=None, analyze=True):
+            yield fake, object()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt_path = os.path.join(tmpdir, "trace.json")
+            with open(rt_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "schema": "six-degrees-runtime/v1",
+                    "module": "GameAssembly.dll",
+                    "image_base": "0x7FF600000000",
+                    "runtime_edges": [{"from_rva": "0x1000", "to_rva": "0x2000", "count": 4}],
+                    "runtime_strings": [{"caller_rva": "0x2000", "value": "decrypted_hit_url"}],
+                }, fh)
+            base_cov = os.path.join(tmpdir, "base.json")
+            act_cov = os.path.join(tmpdir, "act.json")
+            with open(base_cov, "w", encoding="utf-8") as fh:
+                json.dump({"module": "GameAssembly.dll", "rvas": ["0x3000"]}, fh)
+            with open(act_cov, "w", encoding="utf-8") as fh:
+                json.dump({"module": "GameAssembly.dll", "rvas": ["0x1000", "0x2000", "0x3000"]}, fh)
+            watch_path = os.path.join(tmpdir, "watch.json")
+            with open(watch_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "label": "hp_canary",
+                    "hits": [{"func_rva": "0x1000", "access": "write"}],
+                }, fh)
+
+            with mock.patch.object(sd_ghidra, "open_ghidra_headless", side_effect=_fake_open_ghidra):
+                buf_ctx = io.StringIO()
+                with contextlib.redirect_stdout(buf_ctx):
+                    rc_c = sixdeg.main([
+                        "context", "--backend", "ghidra", "--binary", "GameAssembly.dll",
+                        "--root", "0x180001000",
+                        "--runtime-trace", rt_path,
+                        "--coverage-baseline", base_cov,
+                        "--coverage-action", act_cov,
+                        "--data-bridge", "12",
+                        "--follow-callbacks",
+                    ])
+                self.assertEqual(rc_c, 0)
+                bundle = json.loads(buf_ctx.getvalue())
+                edge_types = {e["type"] for e in bundle["edges"]}
+                self.assertIn("runtime_call", edge_types)
+                self.assertIn("callback_ref", edge_types)
+                self.assertIn("data_bridge", edge_types)
+                nodes_by_id = {n["id"]: n for n in bundle["nodes"]}
+                self.assertEqual(nodes_by_id["0x180002000"]["action_heat"], 1.0)
+                self.assertEqual(nodes_by_id["0x180003000"]["action_heat"], 0.0)
+
+                buf_hunt = io.StringIO()
+                with contextlib.redirect_stdout(buf_hunt):
+                    rc_h = sixdeg.main([
+                        "hunt", "--backend", "ghidra", "--binary", "GameAssembly.dll",
+                        "--keywords", "hp_canary", "--watch-hits", watch_path,
+                    ])
+                self.assertEqual(rc_h, 0)
+                hunt_res = json.loads(buf_hunt.getvalue())
+                self.assertTrue(any(a["kind"] == "watch_hit" for a in hunt_res["anchors"]))
+
+                # Also verify web /api/context forwards Stage 5 options
+                srv = sd_web.create_server(tmpdir, host="127.0.0.1", port=0)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{srv.server_port}/api/context",
+                        data=json.dumps({
+                            "backend": "ghidra",
+                            "binary": "GameAssembly.dll",
+                            "root": "0x180001000",
+                            "runtime_trace": "trace.json",
+                            "data_bridge_max_xrefs": 12,
+                            "follow_callbacks": True,
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        web_res = json.loads(resp.read().decode("utf-8"))
+                    web_edge_types = {e["type"] for e in web_res["data"]["edges"]}
+                    self.assertIn("runtime_call", web_edge_types)
+                    self.assertIn("callback_ref", web_edge_types)
+                    self.assertIn("data_bridge", web_edge_types)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

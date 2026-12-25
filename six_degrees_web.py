@@ -353,6 +353,9 @@ class WorkbenchSessionManager:
         self._active_overlay: Optional[str] = None
         self._active_domain_pack: Optional[str] = None
         self._active_abi: Optional[str] = None
+        self._active_runtime_trace: Optional[str] = None
+        self._active_coverage_pair: Optional[Tuple[str, str]] = None
+        self._active_watch_hits: Optional[str] = None
 
     def get_dump_index(self, path: str) -> sdd.DumpIndex:
         abs_path = os.path.abspath(path)
@@ -384,6 +387,9 @@ class WorkbenchSessionManager:
     def _close_disassembler_locked(self) -> bool:
         was_active = self._session_stack is not None or self._active_module is not None
         if self._active_module is not None:
+            core.clear_runtime_overlay()
+            core.clear_coverage_diff()
+            core.clear_watch_hits()
             if isinstance(self._active_module, core.BinaryBackend):
                 core.clear_symbol_overlay()
                 core.reset_domain_packs()
@@ -401,6 +407,9 @@ class WorkbenchSessionManager:
                 self._active_overlay = None
                 self._active_domain_pack = None
                 self._active_abi = None
+                self._active_runtime_trace = None
+                self._active_coverage_pair = None
+                self._active_watch_hits = None
         return was_active
 
     def _open_backend_session_locked(self, backend: str, abs_binary: str) -> Any:
@@ -455,6 +464,10 @@ class WorkbenchSessionManager:
         overlay: Optional[str] = None,
         domain_pack: Optional[str] = None,
         abi: Optional[str] = None,
+        runtime_trace: Optional[str] = None,
+        coverage_baseline: Optional[str] = None,
+        coverage_action: Optional[str] = None,
+        watch_hits: Optional[str] = None,
     ) -> None:
         resolved_overlay = (
             _resolve_input_file(self.workspace_dir, overlay, must_exist=True)
@@ -466,9 +479,29 @@ class WorkbenchSessionManager:
             if domain_pack
             else None
         )
+        resolved_rt = (
+            _resolve_input_file(self.workspace_dir, runtime_trace, must_exist=True)
+            if runtime_trace
+            else None
+        )
+        resolved_cov: Optional[Tuple[str, str]] = None
+        if coverage_baseline and coverage_action:
+            resolved_cov = (
+                _resolve_input_file(self.workspace_dir, coverage_baseline, must_exist=True),
+                _resolve_input_file(self.workspace_dir, coverage_action, must_exist=True),
+            )
+        resolved_watch = (
+            _resolve_input_file(self.workspace_dir, watch_hits, must_exist=True)
+            if watch_hits
+            else None
+        )
         norm_abi = str(abi).strip() if abi else None
-
         is_proto_backend = isinstance(sd_mod, core.BinaryBackend)
+        img_base = (
+            int(sd_mod.image_base())
+            if (is_proto_backend and hasattr(sd_mod, "image_base"))
+            else (sixdeg._ida_imagebase() if self._active_backend == "ida" else 0)
+        )
 
         if resolved_overlay != self._active_overlay:
             if self._active_overlay is not None:
@@ -523,6 +556,24 @@ class WorkbenchSessionManager:
                         setter(norm_abi)
             self._active_abi = norm_abi
 
+        if resolved_rt != self._active_runtime_trace:
+            core.clear_runtime_overlay()
+            if resolved_rt is not None:
+                core.load_runtime_overlay(resolved_rt, image_base=img_base)
+            self._active_runtime_trace = resolved_rt
+
+        if resolved_cov != self._active_coverage_pair:
+            core.clear_coverage_diff()
+            if resolved_cov is not None:
+                core.load_coverage_diff(resolved_cov[0], resolved_cov[1], image_base=img_base)
+            self._active_coverage_pair = resolved_cov
+
+        if resolved_watch != self._active_watch_hits:
+            core.clear_watch_hits()
+            if resolved_watch is not None:
+                core.load_watch_hits(resolved_watch, image_base=img_base)
+            self._active_watch_hits = resolved_watch
+
     def _resolve_root(self, sd_mod: Any, raw_root: str) -> int:
         if self._active_backend == "ida":
             return sixdeg._resolve_ida_root_ea(sd_mod, raw_root)
@@ -548,11 +599,35 @@ class WorkbenchSessionManager:
         abi: Optional[str] = None,
         max_hops: int = 2,
         max_nodes: int = 35,
+        runtime_trace: Optional[str] = None,
+        coverage_baseline: Optional[str] = None,
+        coverage_action: Optional[str] = None,
+        data_bridge_max_xrefs: int = 0,
+        follow_callbacks: bool = False,
+        follow_vtable_targets: bool = False,
+        max_vtable_targets: int = 4,
     ) -> Dict[str, Any]:
         abs_binary = _resolve_input_file(self.workspace_dir, binary, must_exist=False)
+        extra_kwargs: Dict[str, Any] = {}
+        if int(data_bridge_max_xrefs or 0) > 0:
+            extra_kwargs["data_bridge_max_xrefs"] = int(data_bridge_max_xrefs)
+        if follow_callbacks:
+            extra_kwargs["follow_callbacks"] = True
+        if follow_vtable_targets:
+            extra_kwargs["follow_vtable_targets"] = True
+            extra_kwargs["max_vtable_targets"] = int(max_vtable_targets)
+
         with self._lock:
             sd_mod = self._open_backend_session_locked(backend, abs_binary)
-            self._apply_options_locked(sd_mod, overlay=overlay, domain_pack=domain_pack, abi=abi)
+            self._apply_options_locked(
+                sd_mod,
+                overlay=overlay,
+                domain_pack=domain_pack,
+                abi=abi,
+                runtime_trace=runtime_trace,
+                coverage_baseline=coverage_baseline,
+                coverage_action=coverage_action,
+            )
             ea = self._resolve_root(sd_mod, str(root))
             if isinstance(sd_mod, core.BinaryBackend):
                 return core.extract_khop(
@@ -560,6 +635,7 @@ class WorkbenchSessionManager:
                     ea,
                     max_hops=int(max_hops),
                     max_nodes=int(max_nodes),
+                    **extra_kwargs,
                 )
             return _call_backend_method(
                 sd_mod,
@@ -567,6 +643,7 @@ class WorkbenchSessionManager:
                 ea,
                 max_hops=int(max_hops),
                 max_nodes=int(max_nodes),
+                **extra_kwargs,
             )
 
     def run_hunt(
@@ -579,11 +656,18 @@ class WorkbenchSessionManager:
         domain_pack: Optional[str] = None,
         top: int = 15,
         group: Optional[str] = None,
+        watch_hits: Optional[str] = None,
     ) -> Dict[str, Any]:
         abs_binary = _resolve_input_file(self.workspace_dir, binary, must_exist=False)
         with self._lock:
             sd_mod = self._open_backend_session_locked(backend, abs_binary)
-            self._apply_options_locked(sd_mod, overlay=overlay, domain_pack=domain_pack, abi=None)
+            self._apply_options_locked(
+                sd_mod,
+                overlay=overlay,
+                domain_pack=domain_pack,
+                abi=None,
+                watch_hits=watch_hits,
+            )
             if isinstance(sd_mod, core.BinaryBackend):
                 return core.hunt_keyword_neighborhood(
                     sd_mod,
@@ -840,6 +924,13 @@ class SixDegreesRequestHandler(BaseHTTPRequestHandler):
                     abi=body.get("abi") or None,
                     max_hops=int(body.get("max_hops", 2)),
                     max_nodes=int(body.get("max_nodes", 35)),
+                    runtime_trace=body.get("runtime_trace") or None,
+                    coverage_baseline=body.get("coverage_baseline") or None,
+                    coverage_action=body.get("coverage_action") or None,
+                    data_bridge_max_xrefs=int(body.get("data_bridge_max_xrefs", 0) or 0),
+                    follow_callbacks=bool(body.get("follow_callbacks", False)),
+                    follow_vtable_targets=bool(body.get("follow_vtable_targets", False)),
+                    max_vtable_targets=int(body.get("max_vtable_targets", 4) or 4),
                 )
                 pkt = _build_packet_for_data(bundle)
                 saved_path = None
@@ -864,6 +955,7 @@ class SixDegreesRequestHandler(BaseHTTPRequestHandler):
                     domain_pack=body.get("domain_pack") or None,
                     top=int(body.get("top", 15)),
                     group=body.get("group") or None,
+                    watch_hits=body.get("watch_hits") or None,
                 )
                 pkt = _build_packet_for_data(res)
                 saved_path = None

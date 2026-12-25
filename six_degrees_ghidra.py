@@ -613,6 +613,8 @@ class GhidraBackend:
         import_xrefs: Dict[str, int] = {}
         globals_touched: Set[str] = set()
         global_xrefs: Dict[str, int] = {}
+        global_eas: Dict[str, int] = {}
+        callback_targets: Set[int] = set()
         callees: Set[int] = set()
         callee_edge_types: Dict[int, str] = {}
         callers: Set[int] = set()
@@ -727,11 +729,24 @@ class GhidraBackend:
                                 gname = self.display_name(target_ea)
                                 glabel = f"{gname} (0x{target_ea:X})"
                                 globals_touched.add(glabel)
+                                global_eas[glabel] = target_ea
                                 if glabel not in global_xrefs:
                                     global_xrefs[glabel] = max(
                                         1,
                                         self.count_xrefs(target_ea, GLOBAL_UBIQUITY_XREFS + 1),
                                     )
+                            else:
+                                cb_fn = self._func_mgr.getFunctionAt(target_addr)
+                                if cb_fn is not None and _is_memory_addr(cb_fn.getEntryPoint()):
+                                    cb_ea = int(cb_fn.getEntryPoint().getOffset())
+                                    imp_nm, _ = self._resolve_thunk_import(cb_fn)
+                                    if (
+                                        cb_ea == target_ea
+                                        and cb_ea != func_ea
+                                        and not imp_nm
+                                        and not self._is_external_or_import_block(target_addr)
+                                    ):
+                                        callback_targets.add(cb_ea)
 
                 if call_kind in ("indirect_mem", "indirect_reg") and not resolved_here:
                     indirect_cliffs += 1
@@ -761,6 +776,8 @@ class GhidraBackend:
             "vtable_slots": trimmed["vtable_slots"],
             "globals": trimmed["globals"],
             "global_xrefs": trimmed["global_xrefs"],
+            "global_eas": {g: global_eas[g] for g in trimmed["globals"] if g in global_eas},
+            "callback_targets": sorted(callback_targets),
             "callers": sorted(callers),
             "callees": sorted(callees),
             "callee_edge_types": {k: callee_edge_types.get(k, "calls") for k in callees},
@@ -911,6 +928,40 @@ class GhidraBackend:
 
     def strings_cache_ready(self) -> bool:
         return True
+
+    def global_accessors(self, global_ea: int, limit: int) -> List[int]:
+        addr = self._to_addr(global_ea)
+        if addr is None or limit <= 0:
+            return []
+        accessors: List[int] = []
+        seen: Set[int] = set()
+        for ref in iter_capped(self._ref_mgr.getReferencesTo(addr), BUDGETS["max_xrefs_inspect"]):
+            from_addr = ref.getFromAddress()
+            if from_addr is None:
+                continue
+            fn = self._func_mgr.getFunctionContaining(from_addr)
+            if fn is None or not _is_memory_addr(fn.getEntryPoint()):
+                continue
+            fn_ea = int(fn.getEntryPoint().getOffset())
+            if fn_ea in seen:
+                continue
+            fname = str(fn.getName() or f"FUN_{fn_ea:X}")
+            if is_crt_boilerplate(fname):
+                continue
+            seen.add(fn_ea)
+            accessors.append(fn_ea)
+            if len(accessors) >= limit:
+                break
+        return accessors
+
+    def resolve_vtable_targets(
+        self,
+        func_ea: int,
+        slot: Dict[str, Any],
+        profile: str,
+        limit: int,
+    ) -> List[Tuple[int, str]]:
+        return []
 
     def close(self) -> None:
         if self._decompiler is not None:

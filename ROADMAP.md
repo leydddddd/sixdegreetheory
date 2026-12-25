@@ -98,30 +98,27 @@
 
 ---
 
-## Stage 5 — Hybrid Runtime-Augmented Ego-Graphs & Cliff Bridges (Future Direction)
+## Stage 5 — Hybrid Runtime-Augmented Ego-Graphs & Cliff Bridges (Complete)
 
 > **Core Idea:** Pure static analysis excels at cheap whole-binary mapping, while runtime observation obeys the OS/hardware boundary even under obfuscation. Rather than replacing static `SixDegrees`, Stage 5 treats **live execution residue** as another pluggable overlay that draws missing roads (indirect calls, vtables, API hashing, decrypted strings) directly onto the static ego-graph.
 
-### Step 5.1 — Static Cliff Bridges (Zero-Runtime)
+### Step 5.1 — Static Cliff Bridges (Zero-Runtime) (Complete)
 
-- [ ] **Low-Fan-In Shared Global Edges (`data_bridge`):** Allow `_extract_khop_graph` to optionally traverse low-xref static globals/singletons (`xref_count <= N`, e.g. `<= 12`, filtered by Stage 4's multi-channel hub/IDF guard) as secondary `data_bridge` edges so producer/consumer pairs connected only through shared state (UnityEvents, flags, singletons) become reachable without a direct `call` edge.
-- [ ] **Callback & Data-Ref Cliff Bridging:** Extend Stage 4's `indirect_cliff` markers to optionally link deterministic callback/thread/coroutine function-pointer registrations (`lea rdx, sub_Target` passed into schedulers, state machines, or delegates) as typed edges.
-- [ ] **ABI-Aware Metadata / Vtable Slot Bridging:** Combine Stage 4's declarative ABI descriptors with C++ RTTI or IL2CPP class/interface metadata overlays to link indirect virtual call sites (`[reg + 0xOFF]`) to plausible concrete override targets without cross-table stride confusion.
+- [x] **Low-Fan-In Shared Global Edges (`data_bridge`):** Opt-in `data_bridge_max_xrefs` traversal over low-xref static globals/singletons (filtered below `GLOBAL_UBIQUITY_XREFS = 64`) via `global_accessors` in `six_degrees_core.py`, `IdaBackend`, and `GhidraBackend`.
+- [x] **Callback & Data-Ref Cliff Bridging (`callback_ref`):** Opt-in `follow_callbacks` traversal over non-call function-pointer registrations (`callback_targets` extracted in `IdaBackend` and `GhidraBackend`) as typed `callback_ref` edges.
+- [x] **ABI-Aware Metadata / Vtable Slot Bridging (`vtable`):** Opt-in `follow_vtable_targets` (capped by `max_vtable_targets`) pairing declarative ABI descriptors with `resolve_vtable_targets` to emit confidence-tagged `vtable` edges.
 
-### Step 5.2 — Pluggable Runtime Trace Overlay (`runtime_trace.json`)
+### Step 5.2 — Pluggable Runtime Trace Overlay (`runtime_trace.json`) (Complete)
 
-- [ ] **Disassembler-Agnostic Runtime Overlay Loader (`load_runtime_overlay`):** Extend the existing read-only overlay adapter to ingest lightweight JSON traces captured externally (e.g., Frida Stalker/Interceptor, x64dbg, Intel PT, or DynamoRIO) containing:
-  - `runtime_edges`: Observed `caller_rva -> callee_rva` transitions (bridges indirect `call rax`, vtables, delegates, and API-hashed calls).
-  - `runtime_apis`: Observed OS-boundary API hits (`WSASend`, `CreateFileW`, `QueryPerformanceCounter`, etc.) linked back to their caller RVA when static IAT xrefs are hidden.
-  - `runtime_strings`: Decrypted string literals captured from string-decryptor hooks or runtime memory snapshots, keyed by caller RVA.
-- [ ] **Unified Static + Runtime BFS:** Merge `runtime_edges` into `_extract_khop_graph` with explicit edge typing (`type: "runtime_call"`) and hub boundary-stopping intact, so static and dynamic neighborhoods compress into the same compact bundle.
+- [x] **Disassembler-Agnostic Runtime Overlay Loader (`load_runtime_overlay`):** Pure-Python `six-degrees-runtime/v1` loader with RVA/VA rebasing onto the active `image_base` (`runtime_edges`, `runtime_apis`, `runtime_strings`), plus read-only reference collectors (`tools/export_rhinesse_overlay.py` for live `RhinesseLoader` metadata/RVAs + `tools/frida/trace_runtime.js`).
+- [x] **Unified Static + Runtime BFS:** Automatic merge of `runtime_edges` (`type: "runtime_call"`), `runtime_apis`, and `runtime_strings` inside `_extract_khop_graph` with hub boundary-stopping intact, wired into `sixdeg.py` (`--runtime-trace`) and `six_degrees_web.py`.
 
-### Step 5.3 — Differential Coverage & Execution Residue ("Idle vs. Action")
+### Step 5.3 — Differential Coverage & Execution Residue ("Idle vs. Action") (Complete)
 
-- [ ] **Differential Action Heat (`baseline` vs. `action` traces):** Accept a baseline (idle) coverage set and an active-interaction coverage set (e.g., pressing Attack, saving a file, triggering a network sync), computing `action_heat` for functions that execute _only_ during the target behavior.
-- [ ] **Canary / Memory-Watch Residue Links:** Allow optional memory-watchpoint / canary-hit logs (`address -> touching_func_rva`) to surface as synthetic landmarks/anchors in `hunt_keyword_neighborhood_from_ida` and k-hop scoring—exposing state-mutating functions even when symbols and strings are stripped or obfuscated.
+- [x] **Differential Action Heat (`baseline` vs. `action` traces):** `load_coverage_diff` rebases coverage RVAs and annotates nodes with `action_heat` (`0.0`–`1.0`), wired into `sixdeg.py` (`--coverage-baseline`, `--coverage-action`) and `six_degrees_web.py`.
+- [x] **Canary / Memory-Watch Residue Links:** `load_watch_hits` injects `kind="watch_hit"` 0-hop direct anchors into `hunt_keyword_neighborhood` with backward caller propagation, wired into `sixdeg.py --watch-hits` and `six_degrees_web.py`.
 
-### Step 5.4 — Visualizer & AI Prompt Pack Hybrid Upgrades
+### Step 5.4 — Visualizer & AI Prompt Pack Hybrid Upgrades (Complete)
 
-- [ ] **Hybrid Edge Styling in `visualizer/index.html`:** Visually differentiate edge types (`calls` solid, `runtime_call` glowing/highlighted, `data_bridge` dotted, `vtable` dashed), highlight `indirect_cliff` boundary nodes, and render `action_heat` halos for differential-coverage nodes.
-- [ ] **Prompt Pack Runtime Annotations:** Surface `indirect_cliff` counts, runtime-resolved indirect targets, decrypted runtime strings, and differential `action_heat` tags inside `build_ai_prompt_pack` while preserving the ~400–600 token budget.
+- [x] **Hybrid Edge Styling in `visualizer/index.html`:** Differentiated edge styles (`calls`, glowing `runtime_call`, dotted `data_bridge`, dashed `vtable`, dash-dot `callback_ref`, `tail_call`, `slot_call`), `indirect_cliff` warning rings, `action_heat` halos, Hybrid Demo button, and live Workbench Stage 5 bridge/runtime controls.
+- [x] **Prompt Pack Runtime Annotations:** Surfaces `RT`, `HEAT:*`, `CLIFF:*`, `via thunk`, and `rt:"..."` runtime strings in `build_ai_prompt_pack` while enforcing the compact `<= 600` estimated token budget.
