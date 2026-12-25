@@ -229,7 +229,14 @@ def _ida_resolve_slot_target_ea(slot_ea: int) -> int | None:
         ):
             return target_fn.start_ea
     try:
-        ptr_size = 8 if ida_idaapi.get_inf_structure().is_64bit() else 4
+        is_64 = False
+        try:
+            import ida_ida  # type: ignore
+
+            is_64 = bool(ida_ida.inf_is_64bit())
+        except Exception:
+            is_64 = bool(ida_idaapi.get_inf_structure().is_64bit())
+        ptr_size = 8 if is_64 else 4
         raw_ptr = idc.get_qword(slot_ea) if ptr_size == 8 else idc.get_wide_dword(slot_ea)
         if raw_ptr and raw_ptr != ida_idaapi.BADADDR:
             target_fn = ida_funcs.get_func(raw_ptr)

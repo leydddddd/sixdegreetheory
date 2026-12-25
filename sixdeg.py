@@ -176,7 +176,12 @@ def open_ida_headless(
     import idapro  # type: ignore
     import ida_auto  # type: ignore
 
-    idapro.open_database(binary_path, run_auto_analysis=bool(run_auto_analysis))
+    rc = idapro.open_database(binary_path, run_auto_analysis=bool(run_auto_analysis))
+    if rc != 0:
+        raise RuntimeError(
+            f"idapro.open_database failed (rc={rc}) for '{binary_path}'. "
+            "Check that the file exists and is not locked by an open IDA GUI window."
+        )
     try:
         ida_auto.auto_wait()
         import six_degrees_ida as sd_ida
@@ -202,11 +207,18 @@ def _resolve_ida_root_ea(sd_ida: Any, raw_root: str) -> int:
     ea = core._parse_ea_any(raw_root)
     if ea is not None:
         return ea
+    query = raw_root.strip()
+    query_low = query.lower()
+    # Check loaded overlay symbols (e.g. GlobalGameManager.Awake)
+    for ov_ea, rec in core._OVERLAY_STATE.get("symbols", {}).items():
+        nm = str(rec.get("name", ""))
+        if nm == query or nm.lower() == query_low:
+            return int(ov_ea)
     try:
         import ida_idaapi  # type: ignore
         import ida_name  # type: ignore
 
-        resolved = ida_name.get_name_ea(ida_idaapi.BADADDR, raw_root.strip())
+        resolved = ida_name.get_name_ea(ida_idaapi.BADADDR, query)
         if resolved != ida_idaapi.BADADDR and resolved > 0:
             return int(resolved)
     except Exception:
