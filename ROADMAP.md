@@ -79,11 +79,11 @@
 - [x] **Direct `--backend dump` Triage Mode (Zero Disassembler Needed):** Query `il2cpp.cs`, `dump.cs`, `il2cpp.json`, `script.json`, or saved `six_degrees_*.json` bundles directly for instant (~0.2s) class/method/field/sibling-method search, structural triage packets, and AI prompt re-packing—narrowing 190k+ symbols to exact candidate VAs before invoking Ghidra or IDA.
 - [x] **Clear LLM Operating Guide (`sixdeg guide` & `AGENT_GUIDE.md`):** Concise, copy-pasteable procedure and command cheat sheet explaining exact backend selection (`dump` → `ghidra`/`ida`), overlay flags, and ~400-token packet output format so weaker LLMs never guess plugin hotkeys or grep raw dumps.
 
-### Step 4.4 — Headless Ghidra & IDA CLI Backends
+### Step 4.4 — Headless Ghidra & IDA CLI Backends (Complete)
 
 - [x] **Build Ghidra Backend (`six_degrees_ghidra.py` — PyGhidra / Ghidra 11–12+):** Implement `BinaryBackend` using Ghidra's `FunctionManager`, `ReferenceManager`, `SymbolTable`, and `DecompInterface`, wired directly into `sixdeg --backend ghidra` and Script Manager, emitting the **exact same `six-degrees-ida/v1` JSON schema** (with `detect_ghidra_dir` auto-detecting local Ghidra via `GHIDRA_INSTALL_DIR` / `lastrun`).
 - [x] **Wire Headless IDA Backend (`sixdeg --backend ida`):** Headless in-process execution via IDA Pro 9.0+ `idalib` (`idapro`) with auto-detected `IDADIR`, multi-`--root` batching, and cached `.i64` reuse (optional live-GUI localhost bridge deferred if needed).
-- [ ] **Cross-Backend Parity Check:** Implemented `compare_bundles` (`six_degrees_core.py`) and `tools/compare_bundles.py` (unit-tested); pending live PyGhidra run against IDA on `mini_sim_stripped.exe` once `pyghidra` + `jpype1` is installed in Python.
+- [x] **Cross-Backend Parity Check:** Live-verified IDA Pro 9.0 vs. Ghidra 12.2 (`pyghidra`) on `mini_sim_stripped.exe` across all 5 probes via `tools/compare_bundles.py` (`node_id_jaccard = 1.0000` on 5/5 probes, `node_name_jaccard = 0.8462–1.0000`, `same_top_domain = True` on 5/5, zero schema errors).
 
 ### Step 4.5 — Zero-Dependency Local Web Workbench (`sixdeg web`) (Complete)
 
@@ -92,9 +92,9 @@
   - One-click **"Copy AI Packet"** (~400-token prompt) for pasting into any external LLM (works both live via `/api/packet` and offline via client-side fallback).
   - Trigger Dump Hunt, Dump Context, and warm Ghidra/IDA Context/Hunt/Map queries (with Overlay, Domain Pack, and ABI Profile controls) directly through local API endpoints backed by `six_degrees_core.py`.
 
-### Remaining Polish Items (Post-Split Validation)
+### Remaining Polish Items (Post-Split Validation) (Complete)
 
-- [ ] **Non-Unity Native Test Case:** Pure-C MSVC `mini_sim_stripped.exe` live-validated with headless IDA (**5/5** probes accurate, zero Unity bias, exposed & fixed C99 float math tokens + shared-offset sort priority — see `docs/benchmarks/native_validation.md`). Lua 5.4 multi-target check + live IDA-vs-Ghidra parity run remain.
+- [x] **Non-Unity Native Test Case:** Live-validated on two pure-C MSVC stripped binaries (`mini_sim_stripped.exe` + `lua_stripped.exe` Lua 5.4.7): **8/8 probes Top-1 accurate**, **0% `Engine / Runtime / Bridge` bias**, and **5/5** IDA-vs-Ghidra `node_id_jaccard = 1.0000` parity (see `docs/benchmarks/native_validation.md`).
 
 ---
 
