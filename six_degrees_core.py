@@ -2406,6 +2406,92 @@ def validate_bundle_schema(bundle: Dict[str, Any]) -> List[str]:
     return errors
 
 
+def _normalize_bundle_node_id(raw_id: Any) -> str:
+    """Normalize a hex address ID (e.g. '0x00001000' -> '0x1000') to lowercase."""
+    s = str(raw_id or "").strip()
+    if not s:
+        return ""
+    ea = _parse_ea_any(s)
+    if ea is not None:
+        return f"0x{ea:x}"
+    return s.lower()
+
+
+def _normalize_bundle_node_name(node: Dict[str, Any], norm_id: str) -> str:
+    """Normalize unnamed symbols (sub_*/FUN_*) to their normalized hex ID, else demangle."""
+    raw_name = str(node.get("name") or "").strip()
+    if not raw_name or is_unnamed_symbol(raw_name):
+        return norm_id
+    return demangle_symbol_label(raw_name).lower()
+
+
+def compare_bundles(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Compare two SixDegrees context bundles (e.g. IDA vs Ghidra) for structural
+    and semantic parity: node overlap (Jaccard), domain alignment, and schema health.
+    """
+    nodes_a = a.get("nodes") if isinstance(a, dict) else None
+    nodes_b = b.get("nodes") if isinstance(b, dict) else None
+    list_a = [n for n in nodes_a if isinstance(n, dict)] if isinstance(nodes_a, list) else []
+    list_b = [n for n in nodes_b if isinstance(n, dict)] if isinstance(nodes_b, list) else []
+
+    set_a: Set[str] = set()
+    id_set_a: Set[str] = set()
+    for n in list_a:
+        nid = _normalize_bundle_node_id(n.get("id"))
+        if nid:
+            id_set_a.add(nid)
+        nm = _normalize_bundle_node_name(n, nid)
+        if nm:
+            set_a.add(nm)
+
+    set_b: Set[str] = set()
+    id_set_b: Set[str] = set()
+    for n in list_b:
+        nid = _normalize_bundle_node_id(n.get("id"))
+        if nid:
+            id_set_b.add(nid)
+        nm = _normalize_bundle_node_name(n, nid)
+        if nm:
+            set_b.add(nm)
+
+    name_union = set_a | set_b
+    node_name_jaccard = round(len(set_a & set_b) / len(name_union), 4) if name_union else 1.0
+
+    id_union = id_set_a | id_set_b
+    node_id_jaccard = round(len(id_set_a & id_set_b) / len(id_union), 4) if id_union else 1.0
+
+    roles_a = (a.get("summary") or {}).get("top_roles") if isinstance(a, dict) and isinstance(a.get("summary"), dict) else []
+    roles_b = (b.get("summary") or {}).get("top_roles") if isinstance(b, dict) and isinstance(b.get("summary"), dict) else []
+    top2_a = [str(r.get("domain")) for r in (roles_a or [])[:2] if isinstance(r, dict) and r.get("domain")]
+    top2_b = [str(r.get("domain")) for r in (roles_b or [])[:2] if isinstance(r, dict) and r.get("domain")]
+    top_domain_a = top2_a[0] if top2_a else None
+    top_domain_b = top2_b[0] if top2_b else None
+
+    same_top_domain = bool(top_domain_a is not None and top_domain_a == top_domain_b)
+    top2_overlap = bool(
+        (top_domain_a is not None and top_domain_a in top2_b)
+        or (top_domain_b is not None and top_domain_b in top2_a)
+    )
+
+    return {
+        "node_name_jaccard": node_name_jaccard,
+        "node_id_jaccard": node_id_jaccard,
+        "same_top_domain": same_top_domain,
+        "top2_overlap": top2_overlap,
+        "top_domain_a": top_domain_a,
+        "top_domain_b": top_domain_b,
+        "node_count_a": len(list_a),
+        "node_count_b": len(list_b),
+        "schema_problems": {
+            "a": validate_bundle_schema(a),
+            "b": validate_bundle_schema(b),
+        },
+        "only_in_a": sorted(set_a - set_b),
+        "only_in_b": sorted(set_b - set_a),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Standalone Demo / Verification Mode (Outside Disassemblers)
 # ---------------------------------------------------------------------------
