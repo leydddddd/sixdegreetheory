@@ -9,3 +9,6 @@ __pycache__/
 *.id2
 *.nam
 *.til
+dist/
+targets/
+.worktrees/

@@ -390,6 +390,44 @@ class TestWebWorkbench(unittest.TestCase):
         payload = json.loads(body)
         self.assertIn("Ghidra", payload["error"])
 
+    def test_ghidra_protocol_backend_works_through_warm_session(self) -> None:
+        import six_degrees_ghidra as sd_ghidra
+        from tests.fakes import FakeBackend
+
+        fake_backend = FakeBackend(
+            graph={
+                0x1000: {"name": "WSASend", "is_import": True, "is_thunk": True, "module": "ws2_32.dll", "callers": [0x2000], "callees": []},
+                0x2000: {"name": "FUN_2000", "callers": [], "callees": [0x1000], "imports": ["WSASend"], "import_xrefs": {"WSASend": 2}, "strings": ["socket_ready"], "pseudocode": "void FUN_2000() {}"},
+            },
+            binary_name="native_gh.dll",
+            strings=[(0x3000, "socket_ready")],
+            xref_counts={0x1000: 2, 0x3000: 1},
+            string_callers={0x3000: [0x2000]},
+        )
+        fake_backend.image_base = lambda: 0  # type: ignore[attr-defined]
+
+        @contextlib.contextmanager
+        def _fake_open_ghidra(binary_path: str, ghidra_dir=None, project_dir=None, project_name=None, analyze=True):
+            yield fake_backend, object()
+
+        with mock.patch.object(sd_ghidra, "open_ghidra_headless", side_effect=_fake_open_ghidra) as m_open:
+            st1, _h1, b1 = _http_request(
+                f"{self.base_url}/api/context",
+                method="POST",
+                json_body={"backend": "ghidra", "binary": "native_gh.dll", "root": "0x2000"},
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(json.loads(b1)["data"]["root"], "0x2000")
+
+            st2, _h2, b2 = _http_request(
+                f"{self.base_url}/api/map",
+                method="POST",
+                json_body={"backend": "ghidra", "binary": "native_gh.dll"},
+            )
+            self.assertEqual(st2, 200)
+            self.assertEqual(json.loads(b2)["data"]["schema"], "six-degrees-ida-map/v1")
+            self.assertEqual(m_open.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

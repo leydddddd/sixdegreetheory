@@ -486,11 +486,50 @@ class TestSixdegCli(unittest.TestCase):
             self.assertEqual(rc_m, 0)
             self.assertIn("0x180200100", buf_m.getvalue())
 
-        buf_w = io.StringIO()
-        with contextlib.redirect_stdout(buf_w):
-            rc_w = sixdeg.main(["web"])
+        import six_degrees_web as sd_web
+
+        with mock.patch.object(sd_web, "serve", return_value=0) as m_serve:
+            rc_w = sixdeg.main(["web", "--port", "9012", "--workspace", "."])
         self.assertEqual(rc_w, 0)
-        self.assertIn("visualizer", buf_w.getvalue())
+        m_serve.assert_called_once_with(workspace_dir=".", host="127.0.0.1", port=9012, open_browser=False)
+
+        # Verify --backend ghidra routes through open_ghidra_headless across context, hunt, and map
+        import six_degrees_ghidra as sd_ghidra
+
+        fake_backend = FakeBackend(
+            graph={
+                0x1000: {"name": "WSASend", "is_import": True, "is_thunk": True, "module": "ws2_32.dll", "callers": [0x2000], "callees": []},
+                0x2000: {"name": "FUN_2000", "callers": [], "callees": [0x1000], "imports": ["WSASend"], "import_xrefs": {"WSASend": 2}, "strings": ["socket_connect"], "pseudocode": "void FUN_2000() {}"},
+            },
+            binary_name="ghidra_target.dll",
+            strings=[(0x3000, "socket_connect")],
+            xref_counts={0x1000: 2, 0x3000: 1},
+            string_callers={0x3000: [0x2000]},
+        )
+        fake_backend.image_base = lambda: 0  # type: ignore[attr-defined]
+
+        @contextlib.contextmanager
+        def _fake_open_ghidra(binary_path: str, ghidra_dir=None, project_dir=None, project_name=None, analyze=True):
+            yield fake_backend, object()
+
+        with mock.patch.object(sd_ghidra, "open_ghidra_headless", side_effect=_fake_open_ghidra):
+            buf_gc = io.StringIO()
+            with contextlib.redirect_stdout(buf_gc):
+                rc_gc = sixdeg.main(["context", "--backend", "ghidra", "--binary", "ghidra_target.dll", "--root", "0x2000", "--packet"])
+            self.assertEqual(rc_gc, 0)
+            self.assertIn("ghidra_target.dll", buf_gc.getvalue())
+
+            buf_gh = io.StringIO()
+            with contextlib.redirect_stdout(buf_gh):
+                rc_gh = sixdeg.main(["hunt", "--backend", "ghidra", "--binary", "ghidra_target.dll", "--keywords", "socket", "--packet"])
+            self.assertEqual(rc_gh, 0)
+            self.assertIn("0x2000", buf_gh.getvalue())
+
+            buf_gm = io.StringIO()
+            with contextlib.redirect_stdout(buf_gm):
+                rc_gm = sixdeg.main(["map", "--backend", "ghidra", "--binary", "ghidra_target.dll", "--packet"])
+            self.assertEqual(rc_gm, 0)
+            self.assertIn("0x2000", buf_gm.getvalue())
 
         # Keep core import referenced cleanly
         self.assertTrue(callable(core.build_demo_bundle))

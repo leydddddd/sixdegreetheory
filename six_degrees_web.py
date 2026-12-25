@@ -384,7 +384,12 @@ class WorkbenchSessionManager:
     def _close_disassembler_locked(self) -> bool:
         was_active = self._session_stack is not None or self._active_module is not None
         if self._active_module is not None:
-            sixdeg._cleanup_ida_session_options(self._active_module)
+            if isinstance(self._active_module, core.BinaryBackend):
+                core.clear_symbol_overlay()
+                core.reset_domain_packs()
+                core.reset_abi_profiles()
+            else:
+                sixdeg._cleanup_ida_session_options(self._active_module)
         if self._session_stack is not None:
             try:
                 self._session_stack.close()
@@ -463,43 +468,67 @@ class WorkbenchSessionManager:
         )
         norm_abi = str(abi).strip() if abi else None
 
+        is_proto_backend = isinstance(sd_mod, core.BinaryBackend)
+
         if resolved_overlay != self._active_overlay:
             if self._active_overlay is not None:
-                clr = getattr(sd_mod, "clear_symbol_overlay", None)
-                if callable(clr):
-                    clr()
+                if is_proto_backend:
+                    core.clear_symbol_overlay()
+                else:
+                    clr = getattr(sd_mod, "clear_symbol_overlay", None)
+                    if callable(clr):
+                        clr()
             if resolved_overlay is not None:
-                loader = getattr(sd_mod, "load_symbol_overlay", None)
-                if callable(loader):
-                    img_base = sixdeg._ida_imagebase() if self._active_backend == "ida" else 0
-                    loader(resolved_overlay, image_base=img_base)
+                if is_proto_backend:
+                    img_base = int(sd_mod.image_base()) if hasattr(sd_mod, "image_base") else 0
+                    core.load_symbol_overlay(resolved_overlay, image_base=img_base)
+                else:
+                    loader = getattr(sd_mod, "load_symbol_overlay", None)
+                    if callable(loader):
+                        img_base = sixdeg._ida_imagebase() if self._active_backend == "ida" else 0
+                        loader(resolved_overlay, image_base=img_base)
             self._active_overlay = resolved_overlay
 
         if resolved_pack != self._active_domain_pack:
             if self._active_domain_pack is not None:
-                rst = getattr(sd_mod, "reset_domain_packs", None)
-                if callable(rst):
-                    rst()
+                if is_proto_backend:
+                    core.reset_domain_packs()
+                else:
+                    rst = getattr(sd_mod, "reset_domain_packs", None)
+                    if callable(rst):
+                        rst()
             if resolved_pack is not None:
-                loader = getattr(sd_mod, "load_domain_pack", None)
-                if callable(loader):
-                    loader(resolved_pack)
+                if is_proto_backend:
+                    core.load_domain_pack(resolved_pack)
+                else:
+                    loader = getattr(sd_mod, "load_domain_pack", None)
+                    if callable(loader):
+                        loader(resolved_pack)
             self._active_domain_pack = resolved_pack
 
         if norm_abi != self._active_abi:
             if norm_abi is None:
-                rst = getattr(sd_mod, "reset_abi_profiles", None)
-                if callable(rst):
-                    rst()
+                if is_proto_backend:
+                    core.reset_abi_profiles()
+                else:
+                    rst = getattr(sd_mod, "reset_abi_profiles", None)
+                    if callable(rst):
+                        rst()
             else:
-                setter = getattr(sd_mod, "set_active_abi_profile", None)
-                if callable(setter):
-                    setter(norm_abi)
+                if is_proto_backend:
+                    core.set_active_abi_profile(norm_abi)
+                else:
+                    setter = getattr(sd_mod, "set_active_abi_profile", None)
+                    if callable(setter):
+                        setter(norm_abi)
             self._active_abi = norm_abi
 
     def _resolve_root(self, sd_mod: Any, raw_root: str) -> int:
         if self._active_backend == "ida":
             return sixdeg._resolve_ida_root_ea(sd_mod, raw_root)
+        if self._active_backend == "ghidra" and isinstance(sd_mod, core.BinaryBackend):
+            ghidra_mod = importlib.import_module("six_degrees_ghidra")
+            return int(ghidra_mod.resolve_ghidra_root_ea(sd_mod, raw_root))
         ea = core._parse_ea_any(raw_root)
         if ea is not None:
             return ea
@@ -525,6 +554,13 @@ class WorkbenchSessionManager:
             sd_mod = self._open_backend_session_locked(backend, abs_binary)
             self._apply_options_locked(sd_mod, overlay=overlay, domain_pack=domain_pack, abi=abi)
             ea = self._resolve_root(sd_mod, str(root))
+            if isinstance(sd_mod, core.BinaryBackend):
+                return core.extract_khop(
+                    sd_mod,
+                    ea,
+                    max_hops=int(max_hops),
+                    max_nodes=int(max_nodes),
+                )
             return _call_backend_method(
                 sd_mod,
                 (f"extract_khop_from_{backend}", "extract_khop_from_ida", "extract_khop"),
@@ -548,6 +584,13 @@ class WorkbenchSessionManager:
         with self._lock:
             sd_mod = self._open_backend_session_locked(backend, abs_binary)
             self._apply_options_locked(sd_mod, overlay=overlay, domain_pack=domain_pack, abi=None)
+            if isinstance(sd_mod, core.BinaryBackend):
+                return core.hunt_keyword_neighborhood(
+                    sd_mod,
+                    keywords=keywords,
+                    top_functions=int(top),
+                    group_filter=group or None,
+                )
             return _call_backend_method(
                 sd_mod,
                 (
@@ -575,6 +618,13 @@ class WorkbenchSessionManager:
         with self._lock:
             sd_mod = self._open_backend_session_locked(backend, abs_binary)
             self._apply_options_locked(sd_mod, overlay=overlay, domain_pack=domain_pack, abi=None)
+            if isinstance(sd_mod, core.BinaryBackend):
+                return core.propagate_landmarks(
+                    sd_mod,
+                    max_hops=int(max_hops),
+                    top_per_domain=int(top),
+                    unnamed_only=bool(unnamed_only),
+                )
             return _call_backend_method(
                 sd_mod,
                 (

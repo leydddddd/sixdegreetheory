@@ -1191,7 +1191,11 @@ def main(argv: List[str] | None = None) -> int:
                         else os.path.join(out_target, f"six_degrees_map_{_safe_filename_part(res['binary'])}.json")
                     )
                     _write_bundle(dest, res)
-                else:
+                if args.packet:
+                    import six_degrees_dump as sdd
+
+                    print(sdd.build_dump_packet(res)["prompt"])
+                elif not out_target:
                     print(json.dumps(res, indent=2))
                 return 0
 
@@ -1211,7 +1215,11 @@ def main(argv: List[str] | None = None) -> int:
                         else os.path.join(out_target, f"six_degrees_hunt_{safe_kw}.json")
                     )
                     _write_bundle(dest, res)
-                else:
+                if args.packet:
+                    import six_degrees_dump as sdd
+
+                    print(sdd.build_dump_packet(res)["prompt"])
+                elif not out_target:
                     print(json.dumps(res, indent=2))
                 return 0
         finally:
@@ -1220,4 +1228,7 @@ def main(argv: List[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if "currentProgram" in globals() and "currentAddress" in globals():
+        run_in_ghidra(globals()["currentProgram"], globals()["currentAddress"])
+    else:
+        raise SystemExit(main())

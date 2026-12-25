@@ -272,13 +272,22 @@ def _cmd_guide(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _collect_backends_status(ida_dir_arg: str | None = None) -> Dict[str, Any]:
+def _collect_backends_status(
+    ida_dir_arg: str | None = None,
+    ghidra_dir_arg: str | None = None,
+) -> Dict[str, Any]:
     idapro_spec = importlib.util.find_spec("idapro") is not None
     detected_ida = detect_ida_dir(ida_dir_arg)
 
     pyghidra_spec = importlib.util.find_spec("pyghidra") is not None
-    ghidra_dir = os.environ.get("GHIDRA_INSTALL_DIR")
-    ghidra_dir_valid = bool(ghidra_dir and os.path.isdir(ghidra_dir))
+    detected_ghidra: str | None = None
+    try:
+        import six_degrees_ghidra as sd_ghidra
+
+        detected_ghidra = sd_ghidra.detect_ghidra_dir(ghidra_dir_arg)
+    except Exception:
+        ghidra_dir = ghidra_dir_arg or os.environ.get("GHIDRA_INSTALL_DIR")
+        detected_ghidra = ghidra_dir if (ghidra_dir and os.path.isdir(ghidra_dir)) else None
 
     return {
         "dump": {
@@ -293,15 +302,15 @@ def _collect_backends_status(ida_dir_arg: str | None = None) -> Dict[str, Any]:
             "idalib_filename": _idalib_filename(),
         },
         "ghidra": {
-            "available": bool(pyghidra_spec and ghidra_dir_valid),
+            "available": bool(pyghidra_spec and detected_ghidra),
             "pyghidra_installed": pyghidra_spec,
-            "ghidra_install_dir": ghidra_dir if ghidra_dir_valid else None,
+            "ghidra_install_dir": detected_ghidra,
         },
     }
 
 
 def _cmd_backends(args: argparse.Namespace) -> int:
-    status = _collect_backends_status(args.ida_dir)
+    status = _collect_backends_status(args.ida_dir, getattr(args, "ghidra_dir", None))
     if args.json:
         print(json.dumps(status, indent=2))
         return 0
@@ -318,7 +327,7 @@ def _cmd_backends(args: argparse.Namespace) -> int:
     gh_state = "AVAILABLE" if gh_info["available"] else "UNAVAILABLE"
     print(
         f"  - ghidra : {gh_state} "
-        f"(pyghidra={gh_info['pyghidra_installed']}, GHIDRA_INSTALL_DIR={gh_info['ghidra_install_dir']})"
+        f"(pyghidra={gh_info['pyghidra_installed']}, ghidra_dir={gh_info['ghidra_install_dir']})"
     )
     return 0
 
@@ -335,6 +344,43 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
             top=args.top,
             group_filter=args.group,
         )
+        if args.out:
+            _write_json_file(args.out, res)
+        if args.packet:
+            pkt = sdd.build_dump_packet(res)
+            print(pkt["prompt"])
+        elif not args.out:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Wrote hunt results -> {os.path.abspath(args.out)}")
+        return 0
+
+    if args.backend == "ghidra":
+        if not args.binary:
+            raise ValueError("--binary <file> is required when using --backend ghidra")
+        import six_degrees_core as core
+        import six_degrees_ghidra as sd_ghidra
+
+        with sd_ghidra.open_ghidra_headless(
+            args.binary,
+            ghidra_dir=getattr(args, "ghidra_dir", None),
+            project_dir=getattr(args, "project_dir", None),
+        ) as (backend, _prog):
+            try:
+                if args.overlay:
+                    core.load_symbol_overlay(args.overlay, image_base=backend.image_base())
+                if args.domain_pack:
+                    core.load_domain_pack(args.domain_pack)
+                res = core.hunt_keyword_neighborhood(
+                    backend,
+                    keywords=args.keywords,
+                    top_functions=args.top,
+                    group_filter=args.group,
+                )
+            finally:
+                core.clear_symbol_overlay()
+                core.reset_domain_packs()
+
         if args.out:
             _write_json_file(args.out, res)
         if args.packet:
@@ -399,6 +445,73 @@ def _cmd_context(args: argparse.Namespace) -> int:
             print(json.dumps(payload, indent=2))
         else:
             print(f"Wrote context results -> {os.path.abspath(args.out)}")
+        return 0
+
+    if args.backend == "ghidra":
+        if not args.binary:
+            raise ValueError("--binary <file> is required when using --backend ghidra")
+        raw_roots_g: List[str] = list(args.root or [])
+        if not raw_roots_g and args.target:
+            raw_roots_g = [args.target]
+        if not raw_roots_g:
+            raise ValueError("Provide at least one --root 0xVA (or --target) for --backend ghidra")
+
+        import six_degrees_core as core
+        import six_degrees_ghidra as sd_ghidra
+
+        bundles_g: List[Dict[str, Any]] = []
+        prompts_g: List[str] = []
+        with sd_ghidra.open_ghidra_headless(
+            args.binary,
+            ghidra_dir=getattr(args, "ghidra_dir", None),
+            project_dir=getattr(args, "project_dir", None),
+        ) as (backend, _prog):
+            try:
+                if args.overlay:
+                    core.load_symbol_overlay(args.overlay, image_base=backend.image_base())
+                if args.domain_pack:
+                    core.load_domain_pack(args.domain_pack)
+                if args.abi:
+                    core.set_active_abi_profile(args.abi)
+                for raw_r in raw_roots_g:
+                    ea = sd_ghidra.resolve_ghidra_root_ea(backend, raw_r)
+                    bundle = core.extract_khop(
+                        backend,
+                        ea,
+                        max_hops=args.max_hops,
+                        max_nodes=args.max_nodes,
+                    )
+                    bundles_g.append(bundle)
+                    if args.packet:
+                        pack = core.build_ai_prompt_pack(bundle)
+                        prompts_g.append(
+                            f"[Estimated Tokens: ~{pack['estimated_tokens']} | needs_ai={pack['needs_ai']}]\n"
+                            + pack["prompt"]
+                        )
+            finally:
+                core.clear_symbol_overlay()
+                core.reset_domain_packs()
+                core.reset_abi_profiles()
+
+        if args.out:
+            if os.path.isdir(args.out):
+                for b in bundles_g:
+                    root_id = b.get("root", "func")
+                    nodes = b.get("nodes", [])
+                    root_name = next((n.get("name", root_id) for n in nodes if n.get("id") == root_id), root_id)
+                    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", root_name)
+                    _write_json_file(os.path.join(args.out, f"six_degrees_{safe_name}.json"), b)
+            else:
+                payload = bundles_g[0] if len(bundles_g) == 1 else {"bundles": bundles_g}
+                _write_json_file(args.out, payload)
+
+        if args.packet:
+            print("\n---\n".join(prompts_g))
+        elif not args.out:
+            payload = bundles_g[0] if len(bundles_g) == 1 else {"bundles": bundles_g}
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Wrote {len(bundles_g)} context bundle(s) -> {os.path.abspath(args.out)}")
         return 0
 
     # --backend ida
@@ -466,16 +579,40 @@ def _cmd_map(args: argparse.Namespace) -> int:
     if not args.binary:
         raise ValueError("--binary <file> is required for map")
 
-    with open_ida_headless(args.binary, ida_dir=args.ida_dir, save_idb=args.save_idb) as (sd_ida, _dir):
-        try:
-            _prepare_ida_session_options(sd_ida, overlay=args.overlay, domain_pack=args.domain_pack)
-            res = sd_ida.propagate_landmarks_from_ida(
-                max_hops=args.max_hops,
-                top_per_domain=args.top,
-                unnamed_only=not args.all_funcs,
-            )
-        finally:
-            _cleanup_ida_session_options(sd_ida)
+    if args.backend == "ghidra":
+        import six_degrees_core as core
+        import six_degrees_ghidra as sd_ghidra
+
+        with sd_ghidra.open_ghidra_headless(
+            args.binary,
+            ghidra_dir=getattr(args, "ghidra_dir", None),
+            project_dir=getattr(args, "project_dir", None),
+        ) as (backend, _prog):
+            try:
+                if args.overlay:
+                    core.load_symbol_overlay(args.overlay, image_base=backend.image_base())
+                if args.domain_pack:
+                    core.load_domain_pack(args.domain_pack)
+                res = core.propagate_landmarks(
+                    backend,
+                    max_hops=args.max_hops,
+                    top_per_domain=args.top,
+                    unnamed_only=not args.all_funcs,
+                )
+            finally:
+                core.clear_symbol_overlay()
+                core.reset_domain_packs()
+    else:
+        with open_ida_headless(args.binary, ida_dir=args.ida_dir, save_idb=args.save_idb) as (sd_ida, _dir):
+            try:
+                _prepare_ida_session_options(sd_ida, overlay=args.overlay, domain_pack=args.domain_pack)
+                res = sd_ida.propagate_landmarks_from_ida(
+                    max_hops=args.max_hops,
+                    top_per_domain=args.top,
+                    unnamed_only=not args.all_funcs,
+                )
+            finally:
+                _cleanup_ida_session_options(sd_ida)
 
     if args.out:
         _write_json_file(args.out, res)
@@ -527,13 +664,15 @@ def _cmd_packet(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_web(_args: argparse.Namespace) -> int:
-    viz_path = os.path.join(_REPO_ROOT, "visualizer", "index.html")
-    print(
-        "SixDegrees Local Web Workbench (`sixdeg web`) is scheduled for Step 4.5.\n"
-        f"In the meantime, open {viz_path} in your browser and load any exported JSON bundle."
+def _cmd_web(args: argparse.Namespace) -> int:
+    import six_degrees_web as sd_web
+
+    return sd_web.serve(
+        workspace_dir=args.workspace,
+        host=args.host,
+        port=args.port,
+        open_browser=args.open,
     )
-    return 0
 
 
 def _prompt_nonempty(label: str, default: str = "") -> str:
@@ -612,16 +751,17 @@ def build_parser() -> argparse.ArgumentParser:
     # 2. backends
     p_back = sub.add_parser("backends", help="Check availability of dump, IDA (idalib), and Ghidra backends.")
     p_back.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
+    p_back.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
     p_back.add_argument("--json", action="store_true", help="Emit backend status as JSON.")
     p_back.set_defaults(func=_cmd_backends)
 
     # 3. hunt
     p_hunt = sub.add_parser("hunt", help="Search dumps or binaries for keywords and rank converging targets.")
-    p_hunt.add_argument("--backend", required=True, choices=["dump", "ida"], help="Analysis backend.")
+    p_hunt.add_argument("--backend", required=True, choices=["dump", "ida", "ghidra"], help="Analysis backend.")
     p_hunt.add_argument("--dump", default=None, help="Dump file (.cs/.json) for --backend dump.")
-    p_hunt.add_argument("--binary", default=None, help="Target binary or .i64/.idb for --backend ida.")
+    p_hunt.add_argument("--binary", default=None, help="Target binary or .i64/.idb for --backend ida|ghidra.")
     p_hunt.add_argument("--keywords", required=True, help="Comma/space-separated keywords.")
-    p_hunt.add_argument("--overlay", default=None, help="External symbol overlay (.cs/.json) for IDA.")
+    p_hunt.add_argument("--overlay", default=None, help="External symbol overlay (.cs/.json) for IDA/Ghidra.")
     p_hunt.add_argument("--domain-pack", default=None, help="Custom domain pack JSON path.")
     p_hunt.add_argument("--top", type=int, default=15, help="Maximum matches/functions to return.")
     p_hunt.add_argument("--group", default=None, help="Filter matches by namespace/group substring.")
@@ -629,16 +769,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--packet", action="store_true", help="Print compact AI prompt packet to stdout.")
     p_hunt.add_argument("--save-idb", action="store_true", help="Save IDA database changes on close.")
     p_hunt.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
+    p_hunt.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
+    p_hunt.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
     p_hunt.set_defaults(func=_cmd_hunt)
 
     # 4. context
-    p_ctx = sub.add_parser("context", help="Extract structural dump context or headless IDA k-hop context.")
-    p_ctx.add_argument("--backend", required=True, choices=["dump", "ida"], help="Analysis backend.")
+    p_ctx = sub.add_parser("context", help="Extract structural dump context or headless IDA/Ghidra k-hop context.")
+    p_ctx.add_argument("--backend", required=True, choices=["dump", "ida", "ghidra"], help="Analysis backend.")
     p_ctx.add_argument("--dump", default=None, help="Dump file (.cs/.json) for --backend dump.")
-    p_ctx.add_argument("--binary", default=None, help="Target binary or .i64/.idb for --backend ida.")
+    p_ctx.add_argument("--binary", default=None, help="Target binary or .i64/.idb for --backend ida|ghidra.")
     p_ctx.add_argument("--target", default=None, help="Class.Method, ClassName, or VA for dump triage.")
     p_ctx.add_argument("--root", action="append", default=[], help="Target function VA/name (repeatable for batching).")
-    p_ctx.add_argument("--overlay", default=None, help="External symbol overlay (.cs/.json) for IDA.")
+    p_ctx.add_argument("--overlay", default=None, help="External symbol overlay (.cs/.json) for IDA/Ghidra.")
     p_ctx.add_argument("--domain-pack", default=None, help="Custom domain pack JSON path.")
     p_ctx.add_argument("--abi", default=None, help="ABI vtable profile name (e.g. msvc_cpp, il2cpp_v39).")
     p_ctx.add_argument("--max-hops", type=int, default=2, help="Maximum BFS hops (default: 2).")
@@ -647,11 +789,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--packet", action="store_true", help="Print compact AI prompt packet(s) to stdout.")
     p_ctx.add_argument("--save-idb", action="store_true", help="Save IDA database changes on close.")
     p_ctx.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
+    p_ctx.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
+    p_ctx.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
     p_ctx.set_defaults(func=_cmd_context)
 
     # 5. map
-    p_map = sub.add_parser("map", help="Run Reverse Six Degrees whole-binary subsystem mapping (IDA).")
-    p_map.add_argument("--backend", default="ida", choices=["ida"], help="Analysis backend (default: ida).")
+    p_map = sub.add_parser("map", help="Run Reverse Six Degrees whole-binary subsystem mapping (IDA/Ghidra).")
+    p_map.add_argument("--backend", default="ida", choices=["ida", "ghidra"], help="Analysis backend (default: ida).")
     p_map.add_argument("--binary", required=True, help="Target binary or .i64/.idb.")
     p_map.add_argument("--overlay", default=None, help="External symbol overlay (.cs/.json).")
     p_map.add_argument("--domain-pack", default=None, help="Custom domain pack JSON path.")
@@ -662,6 +806,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--packet", action="store_true", help="Print compact AI prompt packet to stdout.")
     p_map.add_argument("--save-idb", action="store_true", help="Save IDA database changes on close.")
     p_map.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
+    p_map.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
+    p_map.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
     p_map.set_defaults(func=_cmd_map)
 
     # 6. packet
@@ -675,7 +821,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_menu.set_defaults(func=_cmd_menu)
 
     # 8. web
-    p_web = sub.add_parser("web", help="Information about the local web workbench (Step 4.5).")
+    p_web = sub.add_parser("web", help="Launch the zero-dependency Local Web Workbench (visualizer/index.html).")
+    p_web.add_argument("--workspace", default=".", help="Workspace root directory (default: .)")
+    p_web.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_web.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_web.add_argument("--open", action="store_true", help="Automatically open browser tab")
     p_web.set_defaults(func=_cmd_web)
 
     return parser
