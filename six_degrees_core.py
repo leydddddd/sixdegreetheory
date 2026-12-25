@@ -210,6 +210,7 @@ GLOBAL_UBIQUITY_XREFS = 64
 BUDGETS: Dict[str, int] = {
     "max_xrefs_inspect": 4096,
     "large_binary_bytes": 64 * 1024 * 1024,
+    "max_named_symbols_scan": 100000,
 }
 
 
@@ -739,11 +740,24 @@ def looks_obfuscated_symbol(name: str) -> bool:
 
 
 def is_plausible_string(text: str) -> bool:
-    """Filter out binary garbage accidentally decoded as UTF-16/UTF-8 strings."""
+    """Filter out binary garbage or ASCII bytes misdecoded as UTF-16-LE mojibake."""
     if not text or len(text) < 3:
         return False
-    printable = sum(1 for ch in text if ch.isprintable() and ord(ch) < 0x10000)
-    alnum = sum(1 for ch in text if ch.isalnum())
+    printable = 0
+    alnum = 0
+    ascii_pair_mojibake = 0
+    for ch in text:
+        cp = ord(ch)
+        if ch.isprintable() and cp < 0x10000:
+            printable += 1
+        if ch.isalnum():
+            alnum += 1
+        lo = cp & 0xFF
+        hi = cp >> 8
+        if 0x20 <= hi <= 0x7E and 0x20 <= lo <= 0x7E:
+            ascii_pair_mojibake += 1
+    if ascii_pair_mojibake >= 3 and (ascii_pair_mojibake / len(text)) >= 0.70:
+        return False
     return alnum >= 2 and (printable / len(text)) >= 0.85
 
 
@@ -2042,6 +2056,8 @@ def _match_keywords(text: str, kw_list: List[str]) -> Tuple[str | None, bool]:
     if not text:
         return None, False
     low = text.lower()
+    if not any(kw in low for kw in kw_list):
+        return None, False
     tokens = tokenize_landmark(text)
     for kw in kw_list:
         if kw in tokens:
@@ -2182,8 +2198,8 @@ def hunt_keyword_neighborhood(
                 "weight": round(idf_damping(xref_cnt) * 1.3, 4),
             })
 
-    # 1. Fast scan of named symbols (exports, imports, named funcs/globals)
-    for ea, name in backend.iter_named_symbols():
+    # 1. Fast bounded scan of named symbols (exports, imports, named funcs/globals)
+    for ea, name in iter_capped(backend.iter_named_symbols(), BUDGETS["max_named_symbols_scan"]):
         if len(anchors) >= max_anchors:
             break
         if not name or is_unnamed_symbol(name):

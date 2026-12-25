@@ -192,6 +192,8 @@ def _clean_import_name(raw_name: str) -> str:
     for prefix in ("__imp_", "cs:", "j_", "."):
         if name.startswith(prefix):
             name = name[len(prefix):]
+    if name.startswith(("?", "_Z", "__Z")):
+        return demangle_symbol_label(name)
     return name
 
 

@@ -534,6 +534,42 @@ class TestSixdegCli(unittest.TestCase):
         # Keep core import referenced cleanly
         self.assertTrue(callable(core.build_demo_bundle))
 
+    def test_warm_server_flag_routes_cli_to_live_workbench(self) -> None:
+        import threading
+        import six_degrees_web as sd_web
+        import sixdeg
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cs_path = os.path.join(tmpdir, "il2cpp.cs")
+            with open(cs_path, "w", encoding="utf-8") as fh:
+                fh.write(SAMPLE_CS)
+
+            srv = sd_web.create_server(tmpdir, host="127.0.0.1", port=0)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{srv.server_port}"
+            try:
+                buf_h = io.StringIO()
+                with contextlib.redirect_stdout(buf_h):
+                    rc_h = sixdeg.main([
+                        "hunt", "--server", base_url, "--backend", "dump",
+                        "--dump", "il2cpp.cs", "--keywords", "speedhack", "--packet",
+                    ])
+                self.assertEqual(rc_h, 0)
+                self.assertIn("OnSpeedHackDetected", buf_h.getvalue())
+
+                buf_c = io.StringIO()
+                with contextlib.redirect_stdout(buf_c):
+                    rc_c = sixdeg.main([
+                        "context", "--server", base_url, "--backend", "dump",
+                        "--dump", "il2cpp.cs", "--target", "GlobalGameManager.Awake", "--packet",
+                    ])
+                self.assertEqual(rc_c, 0)
+                self.assertIn("0x180100200", buf_c.getvalue())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

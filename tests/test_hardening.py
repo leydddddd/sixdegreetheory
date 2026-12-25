@@ -445,6 +445,42 @@ class TestResourceBudgetsAndScopeSafety(unittest.TestCase):
         bundle = ns["build_demo_bundle"]()
         self.assertEqual(bundle["schema"], "six-degrees-ida/v1")
 
+    def test_is_plausible_string_rejects_utf16_ascii_mojibake(self) -> None:
+        # "user32.dll" and "CrashReport" misdecoded as UTF-16-LE (seen on BlueArchive stress test)
+        self.assertFalse(sd.is_plausible_string("\u7375\u7265\u3233\u642e\u6c6c"))
+        self.assertFalse(sd.is_plausible_string("\u7243\u7361\u5268\u7065\u726f\u6574"))
+        # Real ASCII and normal strings remain accepted
+        self.assertTrue(sd.is_plausible_string("user32.dll"))
+        self.assertTrue(sd.is_plausible_string("CrashReporter_SendStartupInfo"))
+
+    def test_hunt_caps_named_symbols_scan_budget(self) -> None:
+        from tests.fakes import FakeBackend
+
+        pulled = []
+
+        class _HugeNamesBackend(FakeBackend):
+            def iter_named_symbols(self):
+                for i in range(50):
+                    pulled.append(i)
+                    yield (0x1000 + i * 4, f"UnrelatedFunc_{i}")
+
+        orig_cap = sd.BUDGETS["max_named_symbols_scan"]
+        try:
+            sd.BUDGETS["max_named_symbols_scan"] = 7
+            backend = _HugeNamesBackend(graph={})
+            sd.hunt_keyword_neighborhood(backend, "socket", scan_strings=False)
+            self.assertEqual(len(pulled), 7)
+        finally:
+            sd.BUDGETS["max_named_symbols_scan"] = orig_cap
+
+    def test_clean_import_name_demangles_cpp_exports(self) -> None:
+        import six_degrees_ghidra as sdg
+        import six_degrees_ida as sdi
+
+        mangled = "?Baselib_SystemSemaphore_Acquire@il2cpp_baselib@@YAXUBaselib_SystemSemaphore_Handle@1@@Z"
+        self.assertEqual(sdi._ida_clean_import_name(mangled), "il2cpp_baselib::Baselib_SystemSemaphore_Acquire")
+        self.assertEqual(sdg._clean_import_name(mangled), "il2cpp_baselib::Baselib_SystemSemaphore_Acquire")
+
 
 if __name__ == "__main__":
     unittest.main()

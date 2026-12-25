@@ -114,11 +114,13 @@ def _ida_is_import(ea: int) -> bool:
 
 
 def _ida_clean_import_name(raw_name: str) -> str:
-    """Normalize IDA import/thunk prefixes like __imp_, cs:, j_, or leading '.'."""
+    """Normalize IDA import/thunk prefixes like __imp_, cs:, j_, or leading '.' and demangle C++ imports."""
     name = raw_name.strip()
     for prefix in ("__imp_", "cs:", "j_", "."):
         if name.startswith(prefix):
             name = name[len(prefix):]
+    if name.startswith(("?", "_Z", "__Z")):
+        return demangle_symbol_label(name)
     return name
 
 
@@ -418,8 +420,26 @@ class IdaBackend:
     def binary_size(self) -> int:
         input_path = ida_nalt.get_input_file_path() or ""
         try:
-            return os.path.getsize(input_path) if input_path and os.path.isfile(input_path) else 0
+            if input_path and os.path.isfile(input_path):
+                return os.path.getsize(input_path)
         except OSError:
+            pass
+        try:
+            import ida_loader  # type: ignore
+
+            idb_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or ""
+            if idb_path and os.path.isfile(idb_path):
+                return os.path.getsize(idb_path)
+        except Exception:
+            pass
+        try:
+            total = 0
+            for seg_ea in idautils.Segments():
+                seg = ida_segment.getseg(seg_ea)
+                if seg:
+                    total += int(seg.end_ea - seg.start_ea)
+            return total
+        except Exception:
             return 0
 
     def display_name(self, ea: int) -> str:
@@ -491,8 +511,15 @@ class IdaBackend:
         return seeds
 
     def iter_named_symbols(self) -> Iterable[Tuple[int, str]]:
+        cap = BUDGETS["max_named_symbols_scan"]
+        yielded = 0
         for ea, name in idautils.Names():
-            yield (_ida_resolve_plt_seed_ea(ea), name or "")
+            if not name or is_unnamed_symbol(name):
+                continue
+            yield (_ida_resolve_plt_seed_ea(ea), name)
+            yielded += 1
+            if yielded >= cap:
+                break
 
     def iter_strings(self, limit: int) -> Iterable[Tuple[int, str]]:
         for s in iter_capped(idautils.Strings(), limit):

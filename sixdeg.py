@@ -183,7 +183,8 @@ def open_ida_headless(
             "Check that the file exists and is not locked by an open IDA GUI window."
         )
     try:
-        ida_auto.auto_wait()
+        if run_auto_analysis:
+            ida_auto.auto_wait()
         import six_degrees_ida as sd_ida
 
         yield sd_ida, resolved_dir
@@ -332,8 +333,68 @@ def _cmd_backends(args: argparse.Namespace) -> int:
     return 0
 
 
+def _post_warm_server(server_url: str, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    import urllib.error
+    import urllib.request
+
+    base = server_url.rstrip("/")
+    url = f"{base}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")
+        try:
+            msg = json.loads(err_body).get("error", err_body)
+        except Exception:
+            msg = err_body or str(exc)
+        raise RuntimeError(f"Warm server {url} returned HTTP {exc.code}: {msg}") from exc
+
+
 def _cmd_hunt(args: argparse.Namespace) -> int:
     import six_degrees_dump as sdd
+
+    if getattr(args, "server", None):
+        if args.backend == "dump":
+            if not args.dump:
+                raise ValueError("--dump <file> is required when using --backend dump")
+            resp = _post_warm_server(
+                args.server,
+                "/api/dump/hunt",
+                {"dump": args.dump, "keywords": args.keywords, "top": args.top, "group": args.group},
+            )
+        else:
+            if not args.binary:
+                raise ValueError(f"--binary <file> is required when using --backend {args.backend}")
+            resp = _post_warm_server(
+                args.server,
+                "/api/hunt",
+                {
+                    "backend": args.backend,
+                    "binary": args.binary,
+                    "keywords": args.keywords,
+                    "overlay": args.overlay,
+                    "domain_pack": args.domain_pack,
+                    "top": args.top,
+                    "group": args.group,
+                },
+            )
+        res = resp["data"]
+        if args.out:
+            _write_json_file(args.out, res)
+        if args.packet:
+            print(resp["packet"]["prompt"])
+        elif not args.out:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Wrote hunt results -> {os.path.abspath(args.out)}")
+        return 0
 
     if args.backend == "dump":
         if not args.dump:
@@ -421,6 +482,84 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
 
 def _cmd_context(args: argparse.Namespace) -> int:
     import six_degrees_dump as sdd
+
+    if getattr(args, "server", None):
+        if args.backend == "dump":
+            if not args.dump:
+                raise ValueError("--dump <file> is required when using --backend dump")
+            targets_s: List[str] = []
+            if args.target:
+                targets_s.append(args.target)
+            targets_s.extend(args.root or [])
+            if not targets_s:
+                raise ValueError("--target <Class.Method|0xVA> (or --root) is required for --backend dump")
+            results_s = []
+            prompts_s = []
+            for t in targets_s:
+                resp = _post_warm_server(args.server, "/api/dump/context", {"dump": args.dump, "target": t})
+                results_s.append(resp["data"])
+                prompts_s.append(resp["packet"]["prompt"])
+            if args.out:
+                payload_s: Any = results_s[0] if len(results_s) == 1 else {"results": results_s}
+                _write_json_file(args.out, payload_s)
+            if args.packet:
+                print("\n---\n".join(prompts_s))
+            elif not args.out:
+                payload_s = results_s[0] if len(results_s) == 1 else {"results": results_s}
+                print(json.dumps(payload_s, indent=2))
+            else:
+                print(f"Wrote context results -> {os.path.abspath(args.out)}")
+            return 0
+
+        if not args.binary:
+            raise ValueError(f"--binary <file> is required when using --backend {args.backend}")
+        raw_roots_s: List[str] = list(args.root or [])
+        if not raw_roots_s and args.target:
+            raw_roots_s = [args.target]
+        if not raw_roots_s:
+            raise ValueError(f"Provide at least one --root 0xVA (or --target) for --backend {args.backend}")
+        bundles_s: List[Dict[str, Any]] = []
+        prompts_s = []
+        for raw_r in raw_roots_s:
+            resp = _post_warm_server(
+                args.server,
+                "/api/context",
+                {
+                    "backend": args.backend,
+                    "binary": args.binary,
+                    "root": raw_r,
+                    "overlay": args.overlay,
+                    "domain_pack": args.domain_pack,
+                    "abi": args.abi,
+                    "max_hops": args.max_hops,
+                    "max_nodes": args.max_nodes,
+                },
+            )
+            bundles_s.append(resp["data"])
+            pkt = resp["packet"]
+            prompts_s.append(
+                f"[Estimated Tokens: ~{pkt['estimated_tokens']} | needs_ai={pkt['needs_ai']}]\n"
+                + pkt["prompt"]
+            )
+        if args.out:
+            if os.path.isdir(args.out):
+                for b in bundles_s:
+                    root_id = b.get("root", "func")
+                    nodes = b.get("nodes", [])
+                    root_name = next((n.get("name", root_id) for n in nodes if n.get("id") == root_id), root_id)
+                    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", root_name)
+                    _write_json_file(os.path.join(args.out, f"six_degrees_{safe_name}.json"), b)
+            else:
+                payload_s = bundles_s[0] if len(bundles_s) == 1 else {"bundles": bundles_s}
+                _write_json_file(args.out, payload_s)
+        if args.packet:
+            print("\n---\n".join(prompts_s))
+        elif not args.out:
+            payload_s = bundles_s[0] if len(bundles_s) == 1 else {"bundles": bundles_s}
+            print(json.dumps(payload_s, indent=2))
+        else:
+            print(f"Wrote {len(bundles_s)} context bundle(s) -> {os.path.abspath(args.out)}")
+        return 0
 
     if args.backend == "dump":
         if not args.dump:
@@ -578,6 +717,31 @@ def _cmd_map(args: argparse.Namespace) -> int:
 
     if not args.binary:
         raise ValueError("--binary <file> is required for map")
+
+    if getattr(args, "server", None):
+        resp = _post_warm_server(
+            args.server,
+            "/api/map",
+            {
+                "backend": args.backend,
+                "binary": args.binary,
+                "overlay": args.overlay,
+                "domain_pack": args.domain_pack,
+                "max_hops": args.max_hops,
+                "top": args.top,
+                "unnamed_only": not args.all_funcs,
+            },
+        )
+        res = resp["data"]
+        if args.out:
+            _write_json_file(args.out, res)
+        if args.packet:
+            print(resp["packet"]["prompt"])
+        elif not args.out:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Wrote map bundle -> {os.path.abspath(args.out)}")
+        return 0
 
     if args.backend == "ghidra":
         import six_degrees_core as core
@@ -771,6 +935,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
     p_hunt.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
     p_hunt.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
+    p_hunt.add_argument("--server", default=None, help="Warm sixdeg web URL (e.g. http://127.0.0.1:8765) to avoid cold DB boot.")
     p_hunt.set_defaults(func=_cmd_hunt)
 
     # 4. context
@@ -791,6 +956,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
     p_ctx.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
     p_ctx.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
+    p_ctx.add_argument("--server", default=None, help="Warm sixdeg web URL (e.g. http://127.0.0.1:8765) to avoid cold DB boot.")
     p_ctx.set_defaults(func=_cmd_context)
 
     # 5. map
@@ -808,6 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--ida-dir", default=None, help="Explicit IDA Pro installation directory.")
     p_map.add_argument("--ghidra-dir", default=None, help="Explicit Ghidra installation directory.")
     p_map.add_argument("--project-dir", default=None, help="Ghidra project directory for caching.")
+    p_map.add_argument("--server", default=None, help="Warm sixdeg web URL (e.g. http://127.0.0.1:8765) to avoid cold DB boot.")
     p_map.set_defaults(func=_cmd_map)
 
     # 6. packet
