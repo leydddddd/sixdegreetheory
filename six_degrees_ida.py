@@ -204,6 +204,148 @@ SYNC_TOKENS: Set[str] = {
     "criticalsection", "interlocked", "lock", "unlock",
 }
 
+GLOBAL_UBIQUITY_XREFS = 64
+
+BUDGETS: Dict[str, int] = {
+    "max_xrefs_inspect": 4096,
+    "large_binary_bytes": 64 * 1024 * 1024,
+}
+
+
+def iter_capped(iterable, cap: int):
+    """Yield at most `cap` items from `iterable` without pulling item `cap + 1`."""
+    if cap <= 0:
+        return
+    it = iter(iterable)
+    for _ in range(cap):
+        try:
+            yield next(it)
+        except StopIteration:
+            return
+
+
+_BASE_ABI_PROFILES: Dict[str, Dict[str, Any]] = {
+    "ptr8_generic": {
+        "slot_stride": 8,
+        "header_slots": [],
+        "table_base_offset": 0,
+        "verified_when_aligned": False,
+    },
+    "msvc_cpp": {
+        "slot_stride": 8,
+        "header_slots": [],
+        "table_base_offset": 0,
+        "verified_when_aligned": True,
+    },
+    "itanium_cpp": {
+        "slot_stride": 8,
+        "header_slots": [],
+        "table_base_offset": 0,
+        "verified_when_aligned": True,
+    },
+    "rust_dyn": {
+        "slot_stride": 8,
+        "header_slots": ["drop_in_place", "size", "align"],
+        "table_base_offset": 0,
+        "verified_when_aligned": True,
+    },
+    "il2cpp_v39": {
+        "slot_stride": 16,
+        "header_slots": [],
+        "table_base_offset": None,
+        "verified_when_aligned": True,
+    },
+}
+
+ABI_PROFILES: Dict[str, Dict[str, Any]] = {
+    k: {
+        "slot_stride": v["slot_stride"],
+        "header_slots": list(v["header_slots"]),
+        "table_base_offset": v["table_base_offset"],
+        "verified_when_aligned": v["verified_when_aligned"],
+    }
+    for k, v in _BASE_ABI_PROFILES.items()
+}
+_ACTIVE_ABI_PROFILE: str = "ptr8_generic"
+
+
+def set_active_abi_profile(name: str) -> None:
+    """Select an active ABI vtable descriptor profile by name."""
+    global _ACTIVE_ABI_PROFILE
+    if name not in ABI_PROFILES:
+        raise ValueError(f"Unknown ABI profile: {name}")
+    _ACTIVE_ABI_PROFILE = name
+
+
+def get_active_abi_profile() -> str:
+    """Return the active ABI profile name."""
+    return _ACTIVE_ABI_PROFILE
+
+
+def load_abi_profile(source: str | Dict[str, Any]) -> List[str]:
+    """Load custom ABI descriptor profiles from a JSON file path or dict."""
+    if isinstance(source, str):
+        with open(source, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    elif isinstance(source, dict):
+        data = source
+    else:
+        raise TypeError("source must be a JSON file path or dict")
+
+    if not isinstance(data, dict):
+        raise ValueError("ABI profile JSON must map profile names to specs")
+
+    loaded: List[str] = []
+    for name, spec in data.items():
+        if not isinstance(spec, dict):
+            continue
+        base_off = spec.get("table_base_offset", 0)
+        ABI_PROFILES[str(name)] = {
+            "slot_stride": int(spec.get("slot_stride", 8)),
+            "header_slots": [str(h) for h in (spec.get("header_slots") or [])],
+            "table_base_offset": int(base_off) if base_off is not None else None,
+            "verified_when_aligned": bool(spec.get("verified_when_aligned", False)),
+        }
+        loaded.append(str(name))
+    return loaded
+
+
+def reset_abi_profiles() -> None:
+    """Restore built-in ABI profiles and reset active profile to ptr8_generic."""
+    global _ACTIVE_ABI_PROFILE
+    ABI_PROFILES.clear()
+    for k, v in _BASE_ABI_PROFILES.items():
+        ABI_PROFILES[k] = {
+            "slot_stride": v["slot_stride"],
+            "header_slots": list(v["header_slots"]),
+            "table_base_offset": v["table_base_offset"],
+            "verified_when_aligned": v["verified_when_aligned"],
+        }
+    _ACTIVE_ABI_PROFILE = "ptr8_generic"
+
+
+def vtable_slot_index(offset: int, profile: str | None = None) -> Dict[str, Any]:
+    """Map a byte offset inside a vtable/class table to a slot index & role under the ABI profile."""
+    prof_name = profile or _ACTIVE_ABI_PROFILE
+    if prof_name not in ABI_PROFILES:
+        raise ValueError(f"Unknown ABI profile: {prof_name}")
+    prof = ABI_PROFILES[prof_name]
+    base = prof.get("table_base_offset")
+    stride = int(prof.get("slot_stride", 8) or 0)
+    headers = prof.get("header_slots") or []
+    verified = bool(prof.get("verified_when_aligned", False))
+
+    if base is None or stride <= 0 or offset < int(base):
+        return {"slot": None, "role": None, "confidence": "heuristic_slot"}
+    rel = offset - int(base)
+    if rel % stride != 0:
+        return {"slot": None, "role": None, "confidence": "heuristic_slot"}
+    slot_idx = rel // stride
+    role = str(headers[slot_idx]) if slot_idx < len(headers) else None
+    conf = "verified_abi" if verified else "heuristic_slot"
+    return {"slot": slot_idx, "role": role, "confidence": conf}
+
+
 # x86/x64: [rax+0x18] or [rdi+16] (skip stack/frame pointers rsp/esp/rbp/ebp)
 X86_OFFSET_REGEX = re.compile(
     r"\[(?!(?:[re]?[sb]p|rip)\b)[a-z0-9_]+\s*\+\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+h|\d+)\b",
@@ -262,10 +404,13 @@ def _rank_and_trim_facts(
     max_strings: int = 10,
     max_globals: int = 12,
     max_offsets: int = 12,
+    vtable_slots: List[str] | Set[str] | None = None,
+    max_vtable_slots: int = 8,
+    global_xrefs: Dict[str, int] | None = None,
 ) -> Dict[str, Any]:
     """
-    Rank imports, strings, globals, and struct offsets by signal strength before
-    trimming so alphabetical 'A...' boilerplate never evicts 'Z...' landmarks.
+    Rank imports, strings, globals, struct offsets, and vtable slots by signal
+    strength before trimming so alphabetical 'A...' boilerplate never evicts 'Z...' landmarks.
     """
     uniq_imports = list(set(imports))
     uniq_imports.sort(
@@ -281,6 +426,7 @@ def _rank_and_trim_facts(
     uniq_strings = list(set(strings))
     uniq_strings.sort(
         key=lambda s: (
+            int(is_boilerplate_string(s)),
             -int(bool(score_landmark_text(s, is_api=False))),
             -min(len(s), 64),
             s,
@@ -306,13 +452,20 @@ def _rank_and_trim_facts(
         return (is_header, val, off)
 
     top_offsets = sorted(set(offsets), key=_offset_rank)[:max_offsets]
+    top_vtable_slots = sorted(
+        set(vtable_slots or []),
+        key=lambda off: (parse_offset_value(off) if parse_offset_value(off) is not None else 0, off),
+    )[:max_vtable_slots]
 
+    g_xref_map = global_xrefs or {}
     return {
         "imports": top_imports,
         "import_xrefs": {k: import_xrefs[k] for k in top_imports if k in import_xrefs},
         "strings": top_strings,
         "globals": top_globals,
+        "global_xrefs": {k: g_xref_map[k] for k in top_globals if k in g_xref_map},
         "offsets": top_offsets,
+        "vtable_slots": top_vtable_slots,
     }
 
 
@@ -348,15 +501,207 @@ def parse_offset_value(raw: str) -> int | None:
         return None
 
 
+_SKIP_BASE_REGS: Set[str] = {
+    "rsp", "esp", "rbp", "ebp", "rip", "eip", "sp", "wsp", "x29", "fp",
+}
+
+
+def _build_x86_reg_family() -> Dict[str, str]:
+    fam: Dict[str, str] = {
+        "rax": "rax", "eax": "rax", "ax": "rax", "al": "rax", "ah": "rax",
+        "rbx": "rbx", "ebx": "rbx", "bx": "rbx", "bl": "rbx", "bh": "rbx",
+        "rcx": "rcx", "ecx": "rcx", "cx": "rcx", "cl": "rcx", "ch": "rcx",
+        "rdx": "rdx", "edx": "rdx", "dx": "rdx", "dl": "rdx", "dh": "rdx",
+        "rsi": "rsi", "esi": "rsi", "si": "rsi", "sil": "rsi",
+        "rdi": "rdi", "edi": "rdi", "di": "rdi", "dil": "rdi",
+        "rbp": "rbp", "ebp": "rbp", "bp": "rbp", "bpl": "rbp",
+        "rsp": "rsp", "esp": "rsp", "sp": "rsp", "spl": "rsp",
+        "rip": "rip", "eip": "rip", "ip": "rip",
+    }
+    for i in range(8, 16):
+        r = f"r{i}"
+        fam[r] = r
+        fam[f"{r}d"] = r
+        fam[f"{r}w"] = r
+        fam[f"{r}b"] = r
+    return fam
+
+
+_X86_REG_FAMILY: Dict[str, str] = _build_x86_reg_family()
+_ARM_REG_RE = re.compile(r"^(?:[xw](?:[0-9]|[12][0-9]|30)|r(?:[0-9]|1[0-5])|wsp|sp|fp|lr|xzr|wzr)$", re.IGNORECASE)
+_BRACKET_OP_RE = re.compile(r"\[([^\[\]]+)\]")
+_SCALED_OR_SHIFT_RE = re.compile(r"(\*\s*[248]|lsl\s*#)", re.IGNORECASE)
+_X86_MEM_OFF_RE = re.compile(r"^\s*([a-z0-9_]+)\s*\+\s*(0x[0-9a-f]+|[0-9a-f]+h|\d+)\s*$", re.IGNORECASE)
+_ARM_MEM_OFF_RE = re.compile(r"^\s*([a-z0-9_]+)\s*,\s*#(0x[0-9a-f]+|\d+)\s*$", re.IGNORECASE)
+_ZERO_DEREF_RE = re.compile(
+    r"^(?:(?:[qdxb]|dq|xmm|ymm)?word\s+ptr\s+)?\[\s*([a-z0-9_]+)\s*(?:(?:\+|,\s*#)\s*(?:0x0+|0+h|0+))?\s*\]$",
+    re.IGNORECASE,
+)
+_NON_DEST_MNEMS: Set[str] = {
+    "cmp", "test", "tst", "cmn", "str", "strb", "strh", "stp", "stur",
+    "push", "ret", "retn", "cbz", "cbnz", "tbz", "tbnz", "b", "nop",
+}
+_PRINTF_SPEC_RE = re.compile(r"%[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|t|L)?[a-zA-Z%]")
+_DOTNET_PLACEHOLDER_RE = re.compile(r"\{\d+(?::[^}]*)?\}")
+
+
+def _canonical_reg(reg: str) -> str:
+    r = reg.strip().lower()
+    if r in _X86_REG_FAMILY:
+        return _X86_REG_FAMILY[r]
+    if len(r) >= 2 and r[0] in ("x", "w") and r[1:].isdigit():
+        return f"x{r[1:]}"
+    if r in ("wsp", "sp"):
+        return "sp"
+    if r == "fp":
+        return "x29"
+    if r == "lr":
+        return "x30"
+    if r == "wzr":
+        return "xzr"
+    return r
+
+
+def _is_register_token(tok: str) -> bool:
+    t = tok.strip().lower()
+    return (t in _X86_REG_FAMILY) or bool(_ARM_REG_RE.match(t))
+
+
+def _split_disasm_line(line: str) -> Tuple[str, str]:
+    clean = line.split(";", 1)[0].split("//", 1)[0].strip()
+    if not clean:
+        return "", ""
+    parts = clean.split(None, 1)
+    mnem = parts[0].lower()
+    ops = parts[1].strip() if len(parts) > 1 else ""
+    while mnem in ("lock", "rep", "repe", "repz", "repne", "repnz") and ops:
+        parts = ops.split(None, 1)
+        mnem = parts[0].lower()
+        ops = parts[1].strip() if len(parts) > 1 else ""
+    return mnem, ops
+
+
+def _has_tls_prefix(ops: str, bracket_start: int) -> bool:
+    prefix = ops[max(0, bracket_start - 10):bracket_start].rstrip().lower()
+    return prefix.endswith(("gs:", "fs:"))
+
+
+def extract_offset_facts(disasm_lines: List[str]) -> Dict[str, Set[str]]:
+    """
+    Extract struct field offsets and vtable-tainted slot offsets across a
+    function's disassembly lines (IDA & Ghidra dialects, x86/x64 & ARM64).
+    """
+    offsets: Set[str] = set()
+    vtable_slots: Set[str] = set()
+    tainted_regs: Set[str] = set()
+
+    for line in disasm_lines:
+        mnem, ops = _split_disasm_line(line)
+        if not mnem or mnem in ("call", "callq", "jmp", "blr", "br"):
+            continue
+
+        for m in _BRACKET_OP_RE.finditer(ops):
+            if _has_tls_prefix(ops, m.start()):
+                continue
+            inner = m.group(1)
+            if _SCALED_OR_SHIFT_RE.search(inner):
+                continue
+            m_off = _X86_MEM_OFF_RE.match(inner) or _ARM_MEM_OFF_RE.match(inner)
+            if not m_off:
+                continue
+            base_raw, off_raw = m_off.groups()
+            if base_raw.lower() in _SKIP_BASE_REGS:
+                continue
+            val = parse_offset_value(off_raw)
+            if val is None or not (0x4 <= val <= 0x4000):
+                continue
+            norm_off = f"0x{val:X}"
+            if _canonical_reg(base_raw) in tainted_regs:
+                vtable_slots.add(norm_off)
+            else:
+                offsets.add(norm_off)
+
+        # 1-step taint tracking on destination register
+        if mnem not in _NON_DEST_MNEMS and not mnem.startswith(("j", "b.")) and ops:
+            comma_parts = ops.split(",", 1)
+            dst_tok = comma_parts[0].strip()
+            if _is_register_token(dst_tok):
+                canon_dst = _canonical_reg(dst_tok)
+                tainted_now = False
+                if mnem in ("mov", "ldr", "ldur") and len(comma_parts) == 2:
+                    src_part = comma_parts[1].strip()
+                    if not re.match(r"^(?:gs|fs)\s*:", src_part, re.IGNORECASE):
+                        m_zero = _ZERO_DEREF_RE.match(src_part)
+                        if m_zero and m_zero.group(1).lower() not in _SKIP_BASE_REGS:
+                            tainted_now = True
+                if tainted_now:
+                    tainted_regs.add(canon_dst)
+                else:
+                    tainted_regs.discard(canon_dst)
+
+            if mnem == "ldp" and len(comma_parts) == 2:
+                rest = comma_parts[1].split(",", 1)[0].strip()
+                if _is_register_token(rest):
+                    tainted_regs.discard(_canonical_reg(rest))
+
+    return {"offsets": offsets, "vtable_slots": vtable_slots}
+
+
 def extract_offsets_from_disasm(disasm: str) -> Set[str]:
     """Extract normalized hex struct-like field offsets from x86/x64 or ARM/ARM64 disasm."""
-    found: Set[str] = set()
-    for rx in (X86_OFFSET_REGEX, ARM_OFFSET_REGEX):
-        for m in rx.finditer(disasm):
-            val = parse_offset_value(m.group(1))
-            if val is not None and 0x4 <= val <= 0x4000:
-                found.add(f"0x{val:X}")
-    return found
+    return extract_offset_facts([disasm])["offsets"]
+
+
+def classify_call_site(disasm: str) -> str:
+    """
+    Classify a disassembly instruction's call/branch site across IDA and Ghidra
+    dialects (x86/x64 and ARM64).
+    """
+    mnem, ops = _split_disasm_line(disasm)
+    if not mnem:
+        return "none"
+    if mnem == "bl":
+        return "direct"
+    if mnem in ("blr", "br"):
+        return "indirect_reg"
+    if mnem not in ("call", "callq", "jmp", "b"):
+        return "none"
+
+    ops_clean = re.sub(
+        r"\b(?:qword|dword|word|byte|xword|near|far|short)\s+(?:ptr\s+)?|\bptr\b",
+        "",
+        ops,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    m_br = _BRACKET_OP_RE.search(ops_clean)
+    if m_br:
+        inner = m_br.group(1)
+        if mnem in ("jmp", "b") and _SCALED_OR_SHIFT_RE.search(inner):
+            return "none"
+        tokens = re.findall(r"[A-Za-z0-9_]+", inner)
+        has_gp_reg = any(
+            _is_register_token(t) and t.lower() not in ("rip", "eip")
+            for t in tokens
+        )
+        return "indirect_mem" if has_gp_reg else "rip_slot"
+
+    if re.match(r"^(?:cs|ds)\s*:", ops_clean, re.IGNORECASE):
+        return "rip_slot"
+    if _is_register_token(ops_clean):
+        return "indirect_reg"
+    if ops_clean:
+        return "direct" if mnem in ("call", "callq") else "tail_jmp"
+    return "none"
+
+
+def is_boilerplate_string(s: str) -> bool:
+    """Return True if stripping printf/format specifiers and .NET placeholders leaves <3 alpha chars."""
+    if not s:
+        return True
+    stripped = _PRINTF_SPEC_RE.sub("", s)
+    stripped = _DOTNET_PLACEHOLDER_RE.sub("", stripped)
+    return sum(1 for ch in stripped if ch.isalpha()) < 3
 
 
 def looks_obfuscated_symbol(name: str) -> bool:
@@ -457,9 +802,11 @@ def compute_probabilistic_roles(
         import_xrefs: Dict[str, int] = info.get("import_xrefs", {})
         caller_cnt = int(info.get("caller_count", 0))
 
-        # Score function name if non-generic (skip runtime plumbing hubs at hop > 0)
+        # Score function name if non-generic (skip runtime plumbing hubs at hop > 0
+        # and COMDAT/ICF-folded stubs whose chosen alias name is arbitrary)
         name = info.get("name", "")
-        if name and not name.startswith(("sub_", "FUN_", "loc_")):
+        icf_aliases = int(info.get("icf_aliases", 0))
+        if name and not name.startswith(("sub_", "FUN_", "loc_")) and icf_aliases < 3:
             if not (hop > 0 and is_runtime_plumbing(name)):
                 sym_damp = idf_damping(caller_cnt) if (hop > 0 and caller_cnt > 2) else 1.0
                 sym_key = name.lower().strip()
@@ -474,6 +821,8 @@ def compute_probabilistic_roles(
 
         # Score strings referenced by this node (with diminishing returns for duplicates)
         for s in info.get("strings", []):
+            if is_boilerplate_string(s):
+                continue
             s_key = s.lower().strip()
             for dom, val in score_landmark_text(s, is_api=False).items():
                 dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
@@ -632,11 +981,15 @@ def evaluate_local_suggestion(
         if node_count > 10:
             multi_fn_offsets = [
                 o for o in shared_offsets
-                if len(o.get("touched_by", [])) >= 2
+                if not o.get("is_hub", False)
+                and len(o.get("touched_by", [])) >= 2
                 and not o.get("header_like", (parse_offset_value(str(o.get("offset", ""))) or 0) <= 0x18)
             ]
         else:
-            multi_fn_offsets = [o for o in shared_offsets if len(o.get("touched_by", [])) >= 2]
+            multi_fn_offsets = [
+                o for o in shared_offsets
+                if not o.get("is_hub", False) and len(o.get("touched_by", [])) >= 2
+            ]
         if len(multi_fn_offsets) >= 3:
             ai_reasons.append("rich_shared_struct_offsets")
 
@@ -678,9 +1031,23 @@ def build_context_bundle(
     total_raw = round(sum(r.get("raw_score", 0.0) for r in roles), 3)
     confidence = classify_confidence(total_raw)
     all_offsets: Dict[str, List[str]] = defaultdict(list)
+    all_vtable_slots: Dict[str, List[str]] = defaultdict(list)
+    all_globals: Dict[str, List[str]] = defaultdict(list)
+    global_xref_map: Dict[str, int] = {}
+
     for nid, info in nodes.items():
+        for g_name, g_cnt in (info.get("global_xrefs") or {}).items():
+            if int(g_cnt) > global_xref_map.get(g_name, 0):
+                global_xref_map[g_name] = int(g_cnt)
+        if info.get("is_hub", False):
+            continue
+        label = f"{info.get('name', nid)} (hop {info.get('hop', 0)})"
         for off in info.get("offsets", []):
-            all_offsets[off].append(f"{info.get('name', nid)} (hop {info.get('hop', 0)})")
+            all_offsets[off].append(label)
+        for slot_off in info.get("vtable_slots", []):
+            all_vtable_slots[slot_off].append(label)
+        for g in info.get("globals", []):
+            all_globals[g].append(label)
 
     def _shared_offset_sort_key(kv: Tuple[str, List[str]]) -> Tuple[int, int, int, str]:
         off, fn_list = kv
@@ -696,15 +1063,44 @@ def build_context_bundle(
         }
         for off, fn_list in sorted(all_offsets.items(), key=_shared_offset_sort_key)[:12]
     ]
-    all_globals: Dict[str, List[str]] = defaultdict(list)
-    for nid, info in nodes.items():
-        for g in info.get("globals", []):
-            all_globals[g].append(f"{info.get('name', nid)} (hop {info.get('hop', 0)})")
+
+    vtable_slots_summary: List[Dict[str, Any]] = []
+    for off, fn_list in sorted(
+        all_vtable_slots.items(),
+        key=lambda kv: (-len(kv[1]), parse_offset_value(kv[0]) or 0, kv[0]),
+    )[:12]:
+        val = parse_offset_value(off)
+        slot_info = (
+            vtable_slot_index(val)
+            if val is not None
+            else {"slot": None, "role": None, "confidence": "heuristic_slot"}
+        )
+        vtable_slots_summary.append({
+            "offset": off,
+            "slot": slot_info["slot"],
+            "role": slot_info["role"],
+            "confidence": slot_info["confidence"],
+            "touched_by": fn_list[:6],
+        })
+
     shared_globals = [
         {"global": g, "touched_by": fn_list[:6]}
-        for g, fn_list in sorted(all_globals.items(), key=lambda kv: len(kv[1]), reverse=True)[:10]
-        if len(fn_list) >= 2
-    ]
+        for g, fn_list in sorted(all_globals.items(), key=lambda kv: len(kv[1]), reverse=True)
+        if len(fn_list) >= 2 and global_xref_map.get(g, 0) < GLOBAL_UBIQUITY_XREFS
+    ][:10]
+
+    ubiquitous_globals = [
+        {
+            "global": g,
+            "xref_count": global_xref_map.get(g, 0),
+            "touched_by": fn_list[:6],
+        }
+        for g, fn_list in sorted(
+            all_globals.items(),
+            key=lambda kv: (-global_xref_map.get(kv[0], 0), -len(kv[1]), kv[0]),
+        )
+        if global_xref_map.get(g, 0) >= GLOBAL_UBIQUITY_XREFS
+    ][:5]
 
     root_name = nodes.get(root_id, {}).get("name", root_id)
     local_suggestion = evaluate_local_suggestion(
@@ -729,9 +1125,12 @@ def build_context_bundle(
             "edge_count": len(edges),
             "confidence": confidence,
             "total_raw_score": total_raw,
+            "abi_profile": get_active_abi_profile(),
             "top_roles": roles[:4],
             "shared_offsets": shared_offsets,
+            "vtable_slots": vtable_slots_summary,
             "shared_globals": shared_globals,
+            "ubiquitous_globals": ubiquitous_globals,
             "local_suggestion": local_suggestion,
         },
         "nodes": list(nodes.values()),
@@ -780,12 +1179,13 @@ def build_ai_prompt_pack(
         is_hub = bool(n.get("is_hub", False))
         caller_cnt = int(n.get("caller_count", 0))
         icf_aliases = int(n.get("icf_aliases", 0))
+        n_cliffs = int(n.get("indirect_cliffs", 0))
         imps = n.get("imports", []) or []
         strs = n.get("strings", []) or []
         globs = n.get("globals", []) or []
         has_named_sym = bool(nm and not nm.startswith(("sub_", "FUN_", "loc_")))
 
-        if not (imps or strs or globs or is_hub or has_named_sym):
+        if not (imps or strs or globs or is_hub or has_named_sym or n_cliffs > 0):
             continue
 
         score = 0.0
@@ -808,6 +1208,8 @@ def build_ai_prompt_pack(
             tags.append(f"HUB:{caller_cnt}+ callers" if caller_cnt else "HUB")
         if icf_aliases > 0:
             tags.append(f"ICF:+{icf_aliases}")
+        if n_cliffs > 0:
+            tags.append(f"CLIFF:{n_cliffs}")
         tag_str = f" [{' | '.join(tags)}]" if tags else ""
 
         parts: List[str] = []
@@ -827,9 +1229,19 @@ def build_ai_prompt_pack(
     if len(pseudo) > max_pseudocode_chars:
         pseudo = pseudo[:max_pseudocode_chars] + "\n// [truncated]"
 
+    root_cliffs = int(root_node.get("indirect_cliffs", 0))
+    root_sites = root_node.get("indirect_sites", []) or []
+    conf_line = (
+        f"Local Confidence: {summary.get('confidence', 'unknown').upper()} | "
+        f"Escalation Reasons: {', '.join(local_sug.get('ai_reasons', [])) or 'manual'}"
+    )
+    if root_cliffs > 0:
+        sites_note = f" ({', '.join(root_sites[:3])})" if root_sites else ""
+        conf_line += f" | Indirect Cliffs: {root_cliffs}{sites_note}"
+
     prompt_parts = [
         f"Binary: {bundle.get('binary')} | Target: {root_node.get('name')} ({root_id})",
-        f"Local Confidence: {summary.get('confidence', 'unknown').upper()} | Escalation Reasons: {', '.join(local_sug.get('ai_reasons', [])) or 'manual'}",
+        conf_line,
         "",
         "Neighborhood Roles:",
         *(roles_lines or ["- None"]),
@@ -1240,11 +1652,10 @@ def _ida_is_thunk_to_import(func) -> str | None:
 
 def _ida_count_xrefs_capped(ea: int, cap: int = 512) -> int:
     """Count incoming xrefs to an address up to `cap` (fast even on huge binaries)."""
+    eff_cap = min(cap, BUDGETS["max_xrefs_inspect"])
     count = 0
-    for _ in idautils.XrefsTo(ea, 0):
+    for _ in iter_capped(idautils.XrefsTo(ea, 0), eff_cap):
         count += 1
-        if count >= cap:
-            break
     return max(1, count)
 
 
@@ -1319,22 +1730,55 @@ def _ida_display_name(ea: int) -> str:
     return demangle_symbol_label(ida_nm)
 
 
+def _ida_resolve_slot_target_ea(slot_ea: int) -> int | None:
+    """Resolve a deterministic 1-deref RIP/GOT/data slot address to a non-import function start."""
+    for s_xref in iter_capped(idautils.XrefsFrom(slot_ea, 0), 8):
+        target_ea = s_xref.to
+        target_fn = ida_funcs.get_func(target_ea)
+        if (
+            target_fn
+            and target_fn.start_ea == target_ea
+            and not _ida_is_import(target_ea)
+            and not _ida_is_thunk_to_import(target_fn)
+        ):
+            return target_fn.start_ea
+    try:
+        ptr_size = 8 if ida_idaapi.get_inf_structure().is_64bit() else 4
+        raw_ptr = idc.get_qword(slot_ea) if ptr_size == 8 else idc.get_wide_dword(slot_ea)
+        if raw_ptr and raw_ptr != ida_idaapi.BADADDR:
+            target_fn = ida_funcs.get_func(raw_ptr)
+            if (
+                target_fn
+                and target_fn.start_ea == raw_ptr
+                and not _ida_is_import(raw_ptr)
+                and not _ida_is_thunk_to_import(target_fn)
+            ):
+                return target_fn.start_ea
+    except Exception:
+        pass
+    return None
+
+
 def _ida_extract_function_facts(
     func_ea: int,
     include_pseudocode: bool = False,
     caller_cap: int = 64,
     max_insns: int = 1500,
 ) -> Dict[str, Any]:
-    """Extract strings, imports, struct offsets, shared globals, and optional pseudocode."""
+    """Extract strings, imports, struct offsets, shared globals, indirect cliffs, and optional pseudocode."""
     func = ida_funcs.get_func(func_ea)
     name = _ida_display_name(func_ea)
     strings: List[str] = []
     imports: List[str] = []
     import_xrefs: Dict[str, int] = {}
-    offsets: Set[str] = set()
     globals_touched: Set[str] = set()
+    global_xrefs: Dict[str, int] = {}
     callees: Set[int] = set()
+    callee_edge_types: Dict[int, str] = {}
     callers: Set[int] = set()
+    disasm_lines: List[str] = []
+    indirect_cliffs = 0
+    indirect_sites: List[str] = []
 
     def _record_import(imp_name: str, imp_ea: int) -> None:
         if not imp_name:
@@ -1345,7 +1789,7 @@ def _ida_extract_function_facts(
 
     if func:
         # Walk callers (bounded so 40k-caller hubs in large binaries never stall)
-        for xref in idautils.XrefsTo(func.start_ea, 0):
+        for xref in iter_capped(idautils.XrefsTo(func.start_ea, 0), BUDGETS["max_xrefs_inspect"]):
             if xref.iscode:
                 caller_fn = ida_funcs.get_func(xref.frm)
                 if caller_fn and caller_fn.start_ea != func.start_ea:
@@ -1354,11 +1798,11 @@ def _ida_extract_function_facts(
                         break
 
         # Walk items inside function (bounded so giant generated functions stay fast)
-        for idx, head in enumerate(idautils.FuncItems(func.start_ea)):
-            if idx >= max_insns:
-                break
+        for head in iter_capped(idautils.FuncItems(func.start_ea), max_insns):
             disasm = idc.GetDisasm(head) or ""
-            offsets.update(extract_offsets_from_disasm(disasm))
+            disasm_lines.append(disasm)
+            call_kind = classify_call_site(disasm)
+            resolved_here = False
 
             for xref in idautils.XrefsFrom(head, 0):
                 target = xref.to
@@ -1368,17 +1812,34 @@ def _ida_extract_function_facts(
                         imp_name = _ida_is_thunk_to_import(callee_fn)
                         if imp_name:
                             _record_import(imp_name, callee_fn.start_ea)
+                            resolved_here = True
                         else:
                             callees.add(callee_fn.start_ea)
+                            resolved_here = True
+                            if call_kind == "tail_jmp" and callee_fn.start_ea == target:
+                                callee_edge_types.setdefault(callee_fn.start_ea, "tail_call")
+                            elif call_kind == "rip_slot" and callee_fn.start_ea == target:
+                                callee_edge_types.setdefault(callee_fn.start_ea, "slot_call")
+                            elif call_kind == "direct":
+                                callee_edge_types[callee_fn.start_ea] = "calls"
                     elif _ida_is_import(target):
                         imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
                         _record_import(imp_name, target)
+                        resolved_here = True
                 else:
                     # Indirect IAT calls (e.g. PE x64 `call cs:UnityMain2`) appear as data xrefs to SEG_XTRN
                     if _ida_is_import(target):
                         imp_name = _ida_clean_import_name(ida_name.get_ea_name(target) or "")
                         _record_import(imp_name, target)
+                        resolved_here = True
                         continue
+                    if call_kind == "rip_slot":
+                        slot_target = _ida_resolve_slot_target_ea(target)
+                        if slot_target and slot_target != func.start_ea:
+                            callees.add(slot_target)
+                            callee_edge_types.setdefault(slot_target, "slot_call")
+                            resolved_here = True
+                            continue
                     # Check for ASCII/UTF-8, UTF-16 wide string literal, or overlay C# string literal
                     ov_str = _overlay_string(target)
                     if ov_str:
@@ -1389,7 +1850,19 @@ def _ida_extract_function_facts(
                         strings.append(decoded)
                     elif _ida_is_data_global(target):
                         gname = _ida_display_name(target)
-                        globals_touched.add(f"{gname} (0x{target:X})")
+                        glabel = f"{gname} (0x{target:X})"
+                        globals_touched.add(glabel)
+                        if glabel not in global_xrefs:
+                            global_xrefs[glabel] = _ida_count_xrefs_capped(
+                                target, cap=GLOBAL_UBIQUITY_XREFS + 1
+                            )
+
+            if call_kind in ("indirect_mem", "indirect_reg") and not resolved_here:
+                indirect_cliffs += 1
+                if len(indirect_sites) < 5:
+                    indirect_sites.append(f"0x{head:X}")
+
+    offset_facts = extract_offset_facts(disasm_lines)
 
     pseudocode = None
     if include_pseudocode and func and ida_hexrays.init_hexrays_plugin():
@@ -1405,7 +1878,9 @@ def _ida_extract_function_facts(
         import_xrefs=import_xrefs,
         strings=strings,
         globals_touched=globals_touched,
-        offsets=offsets,
+        offsets=offset_facts["offsets"],
+        vtable_slots=offset_facts["vtable_slots"],
+        global_xrefs=global_xrefs,
     )
     return {
         "id": f"0x{func_ea:X}",
@@ -1415,11 +1890,16 @@ def _ida_extract_function_facts(
         "imports": trimmed["imports"],
         "import_xrefs": trimmed["import_xrefs"],
         "offsets": trimmed["offsets"],
+        "vtable_slots": trimmed["vtable_slots"],
         "globals": trimmed["globals"],
+        "global_xrefs": trimmed["global_xrefs"],
         "callers": sorted(callers),
         "callees": sorted(callees),
+        "callee_edge_types": {k: callee_edge_types.get(k, "calls") for k in callees},
         "caller_count": len(callers),
         "icf_aliases": _overlay_alias_count(func_ea),
+        "indirect_cliffs": indirect_cliffs,
+        "indirect_sites": indirect_sites,
         "pseudocode": pseudocode,
     }
 
@@ -1495,13 +1975,15 @@ def _extract_khop_graph(
                     facts.get("callees", []),
                     key=lambda ea: (1 if is_runtime_plumbing(get_name_fn(ea) or "") else 0, ea),
                 )
+                callee_edge_types = facts.get("callee_edge_types", {})
                 for c_ea in ordered_callees:
                     c_name = get_name_fn(c_ea) or f"sub_{c_ea:X}"
                     if skip_crt and is_crt_boilerplate(c_name):
                         continue
-                    if (cur_ea, c_ea, "calls") not in seen_edges:
-                        seen_edges.add((cur_ea, c_ea, "calls"))
-                        edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{c_ea:X}", "type": "calls"})
+                    edge_type = callee_edge_types.get(c_ea, "calls")
+                    if (cur_ea, c_ea, edge_type) not in seen_edges:
+                        seen_edges.add((cur_ea, c_ea, edge_type))
+                        edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{c_ea:X}", "type": edge_type})
                     if c_ea not in visited:
                         target_list.append((c_ea, hop + 1, _next_relation(relation, "callee")))
 
@@ -1530,11 +2012,15 @@ def _extract_khop_graph(
                 "is_hub": bool(f.get("is_hub", False)),
                 "caller_count": int(f.get("caller_count", 0)),
                 "icf_aliases": int(f.get("icf_aliases", 0)),
+                "indirect_cliffs": int(f.get("indirect_cliffs", 0)),
+                "indirect_sites": list(f.get("indirect_sites", [])),
                 "strings": f["strings"],
                 "imports": f["imports"],
                 "import_xrefs": f.get("import_xrefs", {}),
                 "offsets": f["offsets"],
+                "vtable_slots": list(f.get("vtable_slots", [])),
                 "globals": f.get("globals", []),
+                "global_xrefs": dict(f.get("global_xrefs", {})),
                 "pseudocode": f["pseudocode"],
             }
             for f in visited.values()
@@ -1609,7 +2095,7 @@ def _ida_resolve_plt_seed_ea(ea: int) -> int:
     seg = ida_segment.getseg(ea)
     if not seg or seg.type != ida_segment.SEG_XTRN:
         return ea
-    for xr in idautils.XrefsTo(ea, 0):
+    for xr in iter_capped(idautils.XrefsTo(ea, 0), BUDGETS["max_xrefs_inspect"]):
         fn = ida_funcs.get_func(xr.frm)
         if fn and (_ida_is_import(fn.start_ea) or (fn.flags & ida_funcs.FUNC_THUNK)):
             return fn.start_ea
@@ -1647,10 +2133,8 @@ def collect_landmark_seeds_from_ida(
 
         # Count incoming xrefs on resolved address (`.plt` on ELF, IAT on PE); skip unused
         xref_cnt = 0
-        for _ in idautils.XrefsTo(resolved_ea, 0):
+        for _ in iter_capped(idautils.XrefsTo(resolved_ea, 0), min(512, BUDGETS["max_xrefs_inspect"])):
             xref_cnt += 1
-            if xref_cnt >= 512:
-                break
         if xref_cnt == 0:
             return
 
@@ -1740,7 +2224,7 @@ def propagate_landmarks_from_ida(
     def _get_callers_bounded(ea: int, limit: int) -> List[int]:
         callers: List[int] = []
         seen_c: Set[int] = set()
-        for xr in idautils.XrefsTo(ea, 0):
+        for xr in iter_capped(idautils.XrefsTo(ea, 0), BUDGETS["max_xrefs_inspect"]):
             fn = ida_funcs.get_func(xr.frm)
             if not fn or fn.start_ea == ea or fn.start_ea in seen_c:
                 continue
@@ -1901,11 +2385,25 @@ def _is_framework_group(group: str) -> bool:
     return any(low.startswith(p) for p in FRAMEWORK_GROUP_PREFIXES)
 
 
-def _resolve_scan_strings(scan_strings: bool | None) -> bool:
-    """Default scan_strings=False when a symbol/string overlay is loaded to avoid cold IDA string stalls."""
+def _resolve_scan_strings(
+    scan_strings: bool | None,
+    binary_size: int = 0,
+    strings_cache_ready: bool = False,
+) -> bool:
+    """
+    Resolve whether to scan disassembler strings:
+      - Explicit bool wins.
+      - Overlay loaded -> False.
+      - binary_size > BUDGETS['large_binary_bytes'] without ready cache -> False.
+      - Otherwise -> True.
+    """
     if scan_strings is not None:
         return bool(scan_strings)
-    return not bool(_OVERLAY_STATE["symbols"] or _OVERLAY_STATE["strings"])
+    if _OVERLAY_STATE["symbols"] or _OVERLAY_STATE["strings"]:
+        return False
+    if binary_size > BUDGETS["large_binary_bytes"] and not strings_cache_ready:
+        return False
+    return True
 
 
 def _match_keywords(text: str, kw_list: List[str]) -> Tuple[str | None, bool]:
@@ -1992,7 +2490,24 @@ def hunt_keyword_neighborhood_from_ida(
     if not kw_list:
         raise ValueError("Provide at least one keyword to hunt.")
 
-    effective_scan_strings = _resolve_scan_strings(scan_strings)
+    input_path = ida_nalt.get_input_file_path() or ""
+    try:
+        binary_size = os.path.getsize(input_path) if input_path and os.path.isfile(input_path) else 0
+    except OSError:
+        binary_size = 0
+    strings_cache_ready = False
+    try:
+        import ida_strlist  # type: ignore
+
+        strings_cache_ready = bool(ida_strlist.get_strlist_qty() > 0)
+    except Exception:
+        strings_cache_ready = False
+
+    effective_scan_strings = _resolve_scan_strings(
+        scan_strings,
+        binary_size=binary_size,
+        strings_cache_ready=strings_cache_ready,
+    )
     anchors: List[Dict[str, Any]] = []
     seen_anchor_ea: Set[int] = set()
 
@@ -2034,10 +2549,8 @@ def hunt_keyword_neighborhood_from_ida(
             if not hit_kw or ea in seen_anchor_ea:
                 continue
             xref_cnt = 0
-            for _ in idautils.XrefsTo(ea, 0):
+            for _ in iter_capped(idautils.XrefsTo(ea, 0), min(256, BUDGETS["max_xrefs_inspect"])):
                 xref_cnt += 1
-                if xref_cnt >= 256:
-                    break
             if xref_cnt == 0:
                 continue
             seen_anchor_ea.add(ea)
@@ -2067,10 +2580,8 @@ def hunt_keyword_neighborhood_from_ida(
             continue
         # Ensure anchor has at least 1 incoming xref
         xref_cnt = 0
-        for _ in idautils.XrefsTo(resolved_ea, 0):
+        for _ in iter_capped(idautils.XrefsTo(resolved_ea, 0), min(256, BUDGETS["max_xrefs_inspect"])):
             xref_cnt += 1
-            if xref_cnt >= 256:
-                break
         if xref_cnt == 0:
             continue
         seen_anchor_ea.add(resolved_ea)
@@ -2096,10 +2607,8 @@ def hunt_keyword_neighborhood_from_ida(
             if not hit_kw or s.ea in seen_anchor_ea:
                 continue
             xref_cnt = 0
-            for _ in idautils.XrefsTo(s.ea, 0):
+            for _ in iter_capped(idautils.XrefsTo(s.ea, 0), min(256, BUDGETS["max_xrefs_inspect"])):
                 xref_cnt += 1
-                if xref_cnt >= 256:
-                    break
             if xref_cnt == 0:
                 continue
             seen_anchor_ea.add(s.ea)
@@ -2133,7 +2642,7 @@ def hunt_keyword_neighborhood_from_ida(
                 continue
             callers: List[int] = []
             seen_c: Set[int] = set()
-            for xr in idautils.XrefsTo(cur_ea, 0):
+            for xr in iter_capped(idautils.XrefsTo(cur_ea, 0), BUDGETS["max_xrefs_inspect"]):
                 fn = ida_funcs.get_func(xr.frm)
                 if not fn or fn.start_ea == cur_ea or fn.start_ea in seen_c:
                     continue
@@ -2503,6 +3012,25 @@ def run_load_domain_pack_dialog_in_ida() -> Dict[str, Any] | None:
         return None
 
 
+def run_load_abi_profile_dialog_in_ida() -> Dict[str, Any] | None:
+    """Interactive file picker to load custom runtime ABI vtable descriptors."""
+    path = ida_kernwin.ask_file(False, "*.json", "Select Custom Six Degrees ABI Profile JSON")
+    if not path:
+        return None
+    try:
+        loaded = load_abi_profile(path)
+        if len(loaded) == 1:
+            set_active_abi_profile(loaded[0])
+        ida_kernwin.msg(
+            f"[SixDegrees] Loaded ABI profile(s): {', '.join(loaded)} "
+            f"(active={get_active_abi_profile()})\n"
+        )
+        return {"loaded": loaded, "active": get_active_abi_profile()}
+    except Exception as exc:
+        ida_kernwin.msg(f"[SixDegrees] Failed to load ABI profile: {exc}\n")
+        return None
+
+
 if IN_IDA:
     class _SixDegreesMapAction(ida_kernwin.action_handler_t):
         def activate(self, ctx):
@@ -2536,6 +3064,14 @@ if IN_IDA:
         def update(self, ctx):
             return ida_kernwin.AST_ENABLE_ALWAYS
 
+    class _SixDegreesAbiProfileAction(ida_kernwin.action_handler_t):
+        def activate(self, ctx):
+            run_load_abi_profile_dialog_in_ida()
+            return 1
+
+        def update(self, ctx):
+            return ida_kernwin.AST_ENABLE_ALWAYS
+
     class SixDegreesPlugin(ida_idaapi.plugin_t):
         flags = ida_idaapi.PLUGIN_KEEP
         comment = "k-Hop Landmark & Probabilistic Context Extractor"
@@ -2549,6 +3085,7 @@ if IN_IDA:
         _HUNT_ACTION = "six_degrees:keyword_hunt"
         _OVERLAY_ACTION = "six_degrees:load_overlay"
         _DOMAIN_PACK_ACTION = "six_degrees:load_domain_pack"
+        _ABI_PROFILE_ACTION = "six_degrees:load_abi_profile"
 
         def init(self):
             actions = [
@@ -2580,6 +3117,13 @@ if IN_IDA:
                     "",
                     "Extend behavioral domain scoring from an external JSON pack",
                 ),
+                (
+                    self._ABI_PROFILE_ACTION,
+                    "Six Degrees: Load Runtime ABI Profile...",
+                    _SixDegreesAbiProfileAction(),
+                    "",
+                    "Load custom vtable stride/header ABI descriptors from JSON",
+                ),
             ]
             for act_id, label, handler, hotkey, tooltip in actions:
                 try:
@@ -2594,7 +3138,13 @@ if IN_IDA:
             run_in_ida(max_hops=2)
 
         def term(self):
-            for act_id in (self._MAP_ACTION, self._HUNT_ACTION, self._OVERLAY_ACTION, self._DOMAIN_PACK_ACTION):
+            for act_id in (
+                self._MAP_ACTION,
+                self._HUNT_ACTION,
+                self._OVERLAY_ACTION,
+                self._DOMAIN_PACK_ACTION,
+                self._ABI_PROFILE_ACTION,
+            ):
                 try:
                     ida_kernwin.unregister_action(act_id)
                 except Exception:
