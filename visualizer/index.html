@@ -3,19 +3,22 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Six Degrees IDA — k-Hop Landmark Visualizer</title>
+  <title>SixDegrees — Local Workbench &amp; k-Hop Visualizer</title>
   <style>
     :root {
-      --bg: #0b0f17;
-      --panel: #121826;
-      --panel-2: #182133;
-      --border: #253149;
+      --bg: #090d14;
+      --panel: #111723;
+      --panel-2: #172032;
+      --panel-3: #0c121d;
+      --border: #243048;
+      --border-hi: #354769;
       --text: #e6edf7;
       --muted: #8fa1bf;
       --cyan: #38bdf8;
       --green: #34d399;
       --violet: #a78bfa;
       --amber: #fbbf24;
+      --red: #f87171;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -23,97 +26,417 @@
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
       min-height: 100vh;
-      padding: 16px 20px;
+      padding: 14px 16px;
+      line-height: 1.4;
     }
-    .shell { max-width: 1320px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .shell { max-width: 1580px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+
+    /* Header */
     header {
-      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
-      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 11px 15px;
     }
-    h1 { font-size: 1.08rem; }
-    .sub { font-size: 0.78rem; color: var(--muted); }
-    .actions { display: flex; gap: 8px; align-items: center; }
+    .brand { display: flex; flex-direction: column; gap: 3px; }
+    .brand-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    h1 { font-size: 1.05rem; letter-spacing: -0.01em; }
+    .sub { font-size: 0.76rem; color: var(--muted); }
+    .status-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 0.71rem; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+    .pill-live { border-color: rgba(52,211,153,0.45); color: var(--green); }
+    .pill-live .pill-dot { background: var(--green); box-shadow: 0 0 6px rgba(52,211,153,0.8); }
+    .pill-standalone { border-color: rgba(251,191,36,0.4); color: var(--amber); }
+    .pill-standalone .pill-dot { background: var(--amber); }
+    .pill-ok { border-color: rgba(56,189,248,0.4); color: var(--cyan); }
+    .pill-ok .pill-dot { background: var(--cyan); }
+    .pill-off { opacity: 0.55; }
+
+    .actions { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
     .btn {
       background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 7px 12px; font-size: 0.8rem; font-weight: 600; cursor: pointer;
+      border-radius: 8px; padding: 6px 11px; font-size: 0.78rem; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px; transition: border-color 0.15s, background 0.15s;
     }
+    .btn:hover { border-color: var(--border-hi); background: #1d2940; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary { background: var(--cyan); color: #05131f; border-color: transparent; }
-    .grid { display: grid; grid-template-columns: 1.45fr 1fr; gap: 14px; }
-    @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } }
+    .btn-primary:hover { background: #56cbfa; border-color: transparent; }
+    .btn-green { background: rgba(52,211,153,0.16); color: var(--green); border-color: rgba(52,211,153,0.45); }
+    .btn-green:hover { background: rgba(52,211,153,0.24); }
+    .btn-sm { padding: 4px 8px; font-size: 0.72rem; border-radius: 6px; }
+    .tok-badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.69rem; padding: 1px 6px; border-radius: 999px;
+      background: rgba(5,19,31,0.35); color: inherit; border: 1px solid rgba(255,255,255,0.18);
+    }
+
+    /* Packet Preview Drawer */
+    .packet-drawer {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 14px; display: none; flex-direction: column; gap: 8px;
+    }
+    .packet-drawer.open { display: flex; }
+    .packet-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    /* Workbench layout */
+    .workbench { display: flex; gap: 12px; align-items: flex-start; }
+    .sidebar {
+      width: 330px; flex-shrink: 0; display: flex; flex-direction: column; gap: 12px;
+    }
+    .sidebar.collapsed { display: none; }
+    .main-stage { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+    @media (max-width: 1080px) {
+      .workbench { flex-direction: column; }
+      .sidebar { width: 100%; }
+    }
+
     .card {
       background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-      padding: 14px; display: flex; flex-direction: column; gap: 12px;
+      padding: 13px 14px; display: flex; flex-direction: column; gap: 10px;
     }
     .card h2 {
-      font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.08em;
+      font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.08em;
       color: var(--muted); border-bottom: 1px solid var(--border); padding-bottom: 6px;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
     }
+
+    /* Sidebar forms & browser */
+    .input, select {
+      width: 100%; background: var(--panel-3); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 6px 9px; font-size: 0.78rem; outline: none;
+    }
+    .input:focus, select:focus { border-color: var(--cyan); }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+    .field-lbl { font-size: 0.7rem; color: var(--muted); margin-bottom: 3px; display: block; }
+    .tab-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: var(--panel-3); padding: 4px; border-radius: 8px; border: 1px solid var(--border); }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: none; border-radius: 6px;
+      padding: 5px 8px; font-size: 0.75rem; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--panel-2); color: var(--cyan); }
+    .ws-groups { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+    .ws-group-title { font-size: 0.69rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); margin-bottom: 3px; }
+    .ws-item {
+      width: 100%; text-align: left; background: var(--panel-3); border: 1px solid var(--border);
+      border-radius: 7px; padding: 6px 8px; cursor: pointer; color: var(--text);
+      display: flex; flex-direction: column; gap: 2px; transition: border-color 0.12s;
+    }
+    .ws-item:hover { border-color: var(--cyan); }
+    .ws-item.active { border-color: var(--cyan); background: rgba(56,189,248,0.08); }
+    .ws-item-name { font-size: 0.76rem; font-weight: 600; word-break: break-word; }
+    .ws-item-meta { font-size: 0.68rem; color: var(--muted); word-break: break-word; }
+    .checkbox-row { display: flex; align-items: center; gap: 6px; font-size: 0.74rem; color: var(--muted); }
+    .session-box {
+      font-size: 0.72rem; background: var(--panel-3); border: 1px solid var(--border);
+      border-radius: 7px; padding: 7px 9px; color: var(--muted); display: flex; flex-direction: column; gap: 4px;
+    }
+
+    /* Views */
+    .view-panel { display: none; flex-direction: column; gap: 12px; }
+    .view-panel.active { display: flex; }
+
+    .grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+
     #graphCanvas {
-      width: 100%; height: 420px; background: #070b12; border-radius: 10px;
+      width: 100%; height: 430px; background: #070b12; border-radius: 10px;
       border: 1px solid #1d273b; cursor: pointer; display: block;
     }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.71rem; color: var(--muted); align-items: center; }
+    .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+    .leg-line { width: 18px; height: 2px; display: inline-block; }
+
     .role-row { display: flex; flex-direction: column; gap: 4px; }
-    .role-top { display: flex; justify-content: space-between; font-size: 0.84rem; }
+    .role-top { display: flex; justify-content: space-between; font-size: 0.83rem; }
     .bar { height: 6px; background: #1d273b; border-radius: 999px; overflow: hidden; }
     .bar-fill { height: 100%; background: var(--cyan); }
     .ev { font-size: 0.72rem; color: var(--muted); }
+
     pre {
       background: #070b12; border: 1px solid #1d273b; border-radius: 8px;
-      padding: 10px; font-size: 0.78rem; color: #cde2ff; overflow-x: auto;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 10px; font-size: 0.76rem; color: #cde2ff; overflow-x: auto; max-height: 290px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word;
     }
-    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.76rem; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; }
     .chip {
-      font-size: 0.72rem; padding: 3px 8px; border-radius: 999px;
+      font-size: 0.71rem; padding: 3px 8px; border-radius: 999px;
       background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+      display: inline-flex; align-items: center; gap: 4px;
     }
+    .chip-btn { cursor: pointer; }
+    .chip-btn:hover { border-color: var(--cyan); color: var(--cyan); }
     .chip-amber { border-color: rgba(251,191,36,0.45); color: var(--amber); }
     .chip-green { border-color: rgba(52,211,153,0.45); color: var(--green); }
     .chip-violet { border-color: rgba(167,139,250,0.45); color: var(--violet); }
     .chip-cyan { border-color: rgba(56,189,248,0.45); color: var(--cyan); }
+    .chip-red { border-color: rgba(248,113,113,0.5); color: var(--red); }
+
     .suggestion-box {
       background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px 10px; font-size: 0.78rem; display: flex; flex-direction: column; gap: 4px;
+      padding: 8px 10px; font-size: 0.78rem; display: flex; flex-direction: column; gap: 5px;
     }
+
+    /* Tables & summary cards for Map / Hunt / Dump views */
+    .summary-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .stat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+    .stat-card {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px;
+      padding: 9px 11px; display: flex; flex-direction: column; gap: 3px; cursor: pointer;
+    }
+    .stat-card:hover { border-color: var(--cyan); }
+    .stat-card-title { font-size: 0.78rem; font-weight: 700; color: var(--cyan); }
+    .stat-card-sub { font-size: 0.71rem; color: var(--muted); }
+
+    .tbl-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.77rem; }
+    th, td { padding: 7px 9px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--panel-2); color: var(--muted); font-size: 0.69rem; text-transform: uppercase; letter-spacing: 0.06em; }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(56,189,248,0.04); }
+
+    .toast {
+      position: fixed; right: 18px; bottom: 18px; z-index: 9999;
+      background: #132238; color: var(--text); border: 1px solid var(--cyan);
+      border-radius: 9px; padding: 9px 13px; font-size: 0.78rem; font-weight: 600;
+      box-shadow: 0 10px 26px rgba(0,0,0,0.45); display: none;
+    }
+    .toast.err { border-color: var(--red); color: #fecaca; background: #2a1216; }
+    .toast.show { display: block; }
   </style>
 </head>
 <body>
   <div class="shell">
     <header>
-      <div>
-        <h1>Six Degrees IDA — k-Hop Landmark Spider-Web</h1>
-        <p class="sub">Hover or click any node to inspect its landmarks, shared struct offsets, and probabilistic role scores.</p>
+      <div class="brand">
+        <div class="brand-row">
+          <h1>SixDegrees — Local Workbench</h1>
+          <span id="connPill" class="pill pill-standalone"><span class="pill-dot"></span><span id="connText">Standalone Mode</span></span>
+          <div class="status-row" id="backendPills">
+            <span class="pill pill-ok"><span class="pill-dot"></span>Dump</span>
+            <span class="pill pill-off"><span class="pill-dot"></span>IDA</span>
+            <span class="pill pill-off"><span class="pill-dot"></span>Ghidra</span>
+          </div>
+        </div>
+        <p class="sub" id="activeBanner">Loaded demo bundle (mini_sim.exe) · Open via six_degrees_web.py for live workspace &amp; warm sessions.</p>
       </div>
+
       <div class="actions">
-        <label class="btn btn-primary" for="fileInput">Load Exported IDA JSON</label>
+        <button class="btn" id="btnToggleSidebar" title="Toggle Workspace &amp; Query Sidebar">Sidebar</button>
+        <button class="btn btn-green" id="btnCopyPacket">
+          <span>Copy AI Packet</span>
+          <span class="tok-badge" id="packetTokensBadge">~0 tok</span>
+        </button>
+        <button class="btn" id="btnTogglePacket">Packet Preview</button>
+        <label class="btn btn-primary" for="fileInput">Load Exported JSON</label>
         <input type="file" id="fileInput" accept=".json" style="display:none" />
-        <button class="btn" id="btnLoadDemo">Load Demo (mini_sim.exe)</button>
+        <button class="btn" id="btnLoadDemo">Load Demo</button>
       </div>
     </header>
 
-    <div class="grid">
-      <div class="card">
-        <h2>Relational k-Hop Neighborhood (Click or Hover a Node)</h2>
-        <canvas id="graphCanvas"></canvas>
-        <div id="nodeInspector"></div>
+    <div class="packet-drawer" id="packetDrawer">
+      <div class="packet-head">
+        <div class="chips">
+          <span class="chip chip-cyan" id="packetMetaChip">AI Prompt Packet</span>
+          <span class="chip" id="packetNeedsAiChip">needs_ai: true</span>
+        </div>
+        <button class="btn btn-sm" id="btnClosePacket">Hide</button>
       </div>
+      <pre id="packetPreviewBox"></pre>
+    </div>
 
-      <div class="card">
-        <h2>Probabilistic Role Inference (Hop-Decayed)</h2>
-        <div id="rolesBox"></div>
-        <div id="suggestionBox"></div>
+    <div class="workbench">
+      <aside class="sidebar collapsed" id="sidebar">
+        <div class="card">
+          <h2>
+            <span>Workspace Browser</span>
+            <button class="btn btn-sm" id="btnRefreshWorkspace">Refresh</button>
+          </h2>
+          <div id="liveOnlyNotice" class="ev" style="display:none;">
+            Standalone <code>file://</code> mode active. Run <code>python six_degrees_web.py</code> to enable live workspace browsing and warm disassembler queries.
+          </div>
+          <input class="input" id="workspaceFilter" type="text" placeholder="Filter bundles, dumps, binaries..." />
+          <div class="ws-groups" id="workspaceGroups">
+            <div class="ev">No workspace items loaded yet.</div>
+          </div>
+        </div>
 
-        <h2>Shared Struct Offsets Across Web</h2>
-        <div id="offsetsBox" class="chips"></div>
+        <div class="card">
+          <h2>Quick Query Panel</h2>
+          <div class="tab-bar">
+            <button class="tab-btn active" id="tabDumpBtn" data-tab="dump">Dump Triage</button>
+            <button class="tab-btn" id="tabDisasmBtn" data-tab="disasm">Disassembler</button>
+          </div>
 
-        <h2>Shared Globals Across Web</h2>
-        <div id="globalsBox" class="chips"></div>
+          <div id="tabDumpPanel" style="display:flex;flex-direction:column;gap:8px;">
+            <div>
+              <label class="field-lbl" for="dumpPathInput">Dump File (.cs / .json)</label>
+              <input class="input" id="dumpPathInput" list="dumpOptionsList" placeholder="il2cpp.cs or dump.json" />
+              <datalist id="dumpOptionsList"></datalist>
+            </div>
+            <div>
+              <label class="field-lbl" for="dumpKeywordsInput">Hunt Keywords</label>
+              <div class="row-2" style="grid-template-columns:1fr auto;">
+                <input class="input" id="dumpKeywordsInput" placeholder="damage, health" />
+                <button class="btn btn-primary btn-sm" id="btnRunDumpHunt">Hunt</button>
+              </div>
+            </div>
+            <div>
+              <label class="field-lbl" for="dumpTargetInput">Triage Target (Class.Method / 0xVA)</label>
+              <div class="row-2" style="grid-template-columns:1fr auto;">
+                <input class="input" id="dumpTargetInput" placeholder="PlayerStats.ApplyDamage" />
+                <button class="btn btn-sm" id="btnRunDumpContext">Context</button>
+              </div>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="dumpSaveCheck" />
+              <span>Save result JSON in workspace</span>
+            </label>
+          </div>
 
-        <h2>Root Pseudocode Preview</h2>
-        <pre id="pseudoBox">// Select a bundle to inspect pseudocode</pre>
-      </div>
+          <div id="tabDisasmPanel" style="display:none;flex-direction:column;gap:8px;">
+            <div class="row-2">
+              <div>
+                <label class="field-lbl" for="disasmBackendSelect">Backend</label>
+                <select id="disasmBackendSelect">
+                  <option value="ida">IDA (idalib)</option>
+                  <option value="ghidra">Ghidra (pyghidra)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-lbl" for="disasmAbiSelect">ABI Profile</label>
+                <select id="disasmAbiSelect">
+                  <option value="">Default</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="field-lbl" for="disasmBinaryInput">Binary / .i64 Path</label>
+              <input class="input" id="disasmBinaryInput" list="binaryOptionsList" placeholder="target.i64 or GameAssembly.dll" />
+              <datalist id="binaryOptionsList"></datalist>
+            </div>
+            <div>
+              <label class="field-lbl" for="disasmRootInput">Root VA / Symbol (k-Hop Context)</label>
+              <div class="row-2" style="grid-template-columns:1fr auto;">
+                <input class="input" id="disasmRootInput" placeholder="0x180100200" />
+                <button class="btn btn-primary btn-sm" id="btnRunDisasmContext">k-Hop</button>
+              </div>
+            </div>
+            <div>
+              <label class="field-lbl" for="disasmKeywordsInput">Keyword Hunt</label>
+              <div class="row-2" style="grid-template-columns:1fr auto;">
+                <input class="input" id="disasmKeywordsInput" placeholder="socket, encrypt" />
+                <button class="btn btn-sm" id="btnRunDisasmHunt">Hunt</button>
+              </div>
+            </div>
+            <div class="row-2">
+              <div>
+                <label class="field-lbl" for="disasmOverlayInput">Overlay (optional)</label>
+                <input class="input" id="disasmOverlayInput" list="dumpOptionsList" placeholder="il2cpp.cs" />
+              </div>
+              <div>
+                <label class="field-lbl" for="disasmPackInput">Domain Pack (optional)</label>
+                <input class="input" id="disasmPackInput" list="packOptionsList" placeholder="domain_pack.json" />
+                <datalist id="packOptionsList"></datalist>
+              </div>
+            </div>
+            <div class="row-2">
+              <div>
+                <label class="field-lbl" for="disasmHopsInput">Max Hops</label>
+                <input class="input" id="disasmHopsInput" type="number" min="1" max="4" value="2" />
+              </div>
+              <div style="display:flex;align-items:flex-end;">
+                <button class="btn btn-sm" id="btnRunDisasmMap" style="width:100%;justify-content:center;">Map Binary</button>
+              </div>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="disasmSaveCheck" />
+              <span>Save result JSON in workspace</span>
+            </label>
+            <div class="session-box" id="warmSessionBox">
+              <div>Warm Session: <strong>Idle</strong></div>
+            </div>
+            <button class="btn btn-sm" id="btnCloseSession" style="justify-content:center;">Close Warm Session</button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-stage">
+        <!-- View 1: k-Hop Context -->
+        <section class="view-panel active" id="viewKhop">
+          <div class="grid">
+            <div class="card">
+              <h2>
+                <span>Relational k-Hop Neighborhood (Click or Hover a Node)</span>
+                <span class="ev" id="khopHeaderMeta"></span>
+              </h2>
+              <canvas id="graphCanvas"></canvas>
+              <div class="legend">
+                <span class="leg-item"><span class="leg-line" style="background:rgba(143,161,191,0.7);"></span>calls</span>
+                <span class="leg-item"><span class="leg-line" style="border-top:2px dashed #38bdf8;"></span>tail_call</span>
+                <span class="leg-item"><span class="leg-line" style="border-top:2px dotted #a78bfa;"></span>slot_call</span>
+                <span class="leg-item"><span class="chip chip-amber" style="padding:1px 6px;">HUB</span></span>
+                <span class="leg-item"><span class="chip chip-red" style="padding:1px 6px;">CLIFF</span></span>
+              </div>
+              <div id="nodeInspector"></div>
+            </div>
+
+            <div class="card">
+              <h2>Probabilistic Role Inference (Hop-Decayed)</h2>
+              <div id="rolesBox"></div>
+              <div id="suggestionBox"></div>
+
+              <h2>Shared Struct Offsets Across Web</h2>
+              <div id="offsetsBox" class="chips"></div>
+
+              <h2>
+                <span>Vtable Slots</span>
+                <span class="ev" id="abiProfileBadge"></span>
+              </h2>
+              <div id="vtableBox" class="chips"></div>
+
+              <h2>Shared Globals Across Web</h2>
+              <div id="globalsBox" class="chips"></div>
+
+              <h2>Root Pseudocode Preview</h2>
+              <pre id="pseudoBox">// Select a bundle to inspect pseudocode</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Subsystem Map -->
+        <section class="view-panel" id="viewMap">
+          <div class="card">
+            <h2>
+              <span>Whole-Binary Subsystem Map</span>
+              <span class="ev" id="mapHeaderMeta"></span>
+            </h2>
+            <div id="mapSummaryStrip" class="summary-strip"></div>
+            <div id="mapDomainCards" class="stat-grid"></div>
+          </div>
+          <div id="mapDomainTables" style="display:flex;flex-direction:column;gap:12px;"></div>
+        </section>
+
+        <!-- View 3: Hunt & Dump Triage -->
+        <section class="view-panel" id="viewTriage">
+          <div class="card">
+            <h2>
+              <span id="triageTitle">Hunt / Dump Triage</span>
+              <span class="ev" id="triageMeta"></span>
+            </h2>
+            <div id="triageBody" style="display:flex;flex-direction:column;gap:12px;"></div>
+          </div>
+        </section>
+      </main>
     </div>
   </div>
+
+  <div class="toast" id="toast"></div>
 
   <script>
     const DEMO_BUNDLE = {
@@ -126,76 +449,258 @@
         edge_count: 4,
         confidence: "high",
         total_raw_score: 5.26,
+        abi_profile: "ptr8_generic",
         top_roles: [
-          { domain: "File / Storage I/O", probability: 0.3327, evidence: ['api:fopen (hop 2)', 'api:fwrite (hop 2)', 'api:fclose (hop 2)'] },
-          { domain: "UI / Logging / Text", probability: 0.2309, evidence: ['api:printf (hop 1)'] },
+          { domain: "File / Storage I/O", probability: 0.3327, evidence: ["api:fopen (hop 2)", "api:fwrite (hop 2)", "api:fclose (hop 2)"] },
+          { domain: "UI / Logging / Text", probability: 0.2309, evidence: ["api:printf (hop 1)"] },
           { domain: "Gameplay / Entity State", probability: 0.2053, evidence: ['str:"[EVENT] Player health..." (hop 1)', 'str:"[SIM] Tick #%d ... hp=%.1f" (hop 1)'] },
-          { domain: "Math / Physics / Transform", probability: 0.1155, evidence: ['api:sin (hop 2)', 'api:cos (hop 2)', 'api:sqrt (hop 2)'] },
+          { domain: "Math / Physics / Transform", probability: 0.1155, evidence: ["api:sin (hop 2)", "api:cos (hop 2)", "api:sqrt (hop 2)"] }
         ],
         shared_offsets: [
           { offset: "0x10", header_like: true, touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)", "sub_140001200 (hop 1)", "sub_140001780 (hop 2)"] },
           { offset: "0x14", header_like: true, touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)", "sub_140001780 (hop 2)"] },
           { offset: "0x18", header_like: true, touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)"] },
           { offset: "0x00", header_like: true, touched_by: ["sub_140001200 (hop 1)", "sub_140001500 (hop 2)"] },
-          { offset: "0x04", header_like: true, touched_by: ["sub_140001200 (hop 1)", "sub_140001500 (hop 2)"] },
+          { offset: "0x04", header_like: true, touched_by: ["sub_140001200 (hop 1)", "sub_140001500 (hop 2)"] }
         ],
+        vtable_slots: [],
         shared_globals: [
-          { global: "g_player_state (0x140008020)", touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)", "sub_140001200 (hop 1)"] },
+          { global: "g_player_state (0x140008020)", touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)", "sub_140001200 (hop 1)"] }
         ],
         local_suggestion: {
           suggested_name: null,
           comment: "[SixDegrees] File / Storage I/O (33.3%, HIGH) | via fopen, fwrite, fclose",
           solved_locally: false,
           needs_ai: true,
-          ai_reasons: ["ambiguous_domain_split", "rich_shared_struct_offsets"],
-        },
+          ai_reasons: ["ambiguous_domain_split", "rich_shared_struct_offsets"]
+        }
       },
       nodes: [
         {
-          id: "0x140001420", name: "sub_140001420", hop: 0, relation: "root", is_hub: false, caller_count: 1, icf_aliases: 0,
-          strings: [], imports: [],
-          offsets: ["0x10", "0x14", "0x18"], globals: ["g_player_state (0x140008020)"],
+          id: "0x140001420", name: "sub_140001420", hop: 0, relation: "root", is_hub: false, caller_count: 1, icf_aliases: 0, indirect_cliffs: 0,
+          strings: [], imports: [], offsets: ["0x10", "0x14", "0x18"], vtable_slots: [], globals: ["g_player_state (0x140008020)"],
           pseudocode: "void sub_140001420(void *param_1, float dmg) {\n  float hp = *(float *)(param_1 + 0x10) - dmg;\n  *(float *)(param_1 + 0x10) = hp;\n  if (hp <= 0.0f) {\n    *(int *)(param_1 + 0x18) = 0;\n    sub_140001610(param_1);\n  }\n}"
         },
-        { id: "0x140001610", name: "sub_140001610", hop: 1, relation: "callee", is_hub: false, caller_count: 1, icf_aliases: 0, strings: ["[EVENT] Player health reached 0 -> Respawn triggered"], imports: ["printf"], offsets: ["0x10", "0x14", "0x18"], globals: ["g_player_state (0x140008020)"] },
-        { id: "0x140001200", name: "sub_140001200", hop: 1, relation: "caller", is_hub: false, caller_count: 1, icf_aliases: 0, strings: ["[SIM] Tick #%d pos=(%.1f, %.1f) hp=%.1f"], imports: ["printf"], offsets: ["0x00", "0x04", "0x10"], globals: ["g_player_state (0x140008020)"] },
-        { id: "0x140001500", name: "sub_140001500", hop: 2, relation: "lateral", is_hub: false, caller_count: 1, icf_aliases: 0, strings: [], imports: ["sin", "cos", "sqrt"], offsets: ["0x00", "0x04", "0x08"], globals: [] },
-        { id: "0x140001780", name: "sub_140001780", hop: 2, relation: "callee", is_hub: false, caller_count: 1, icf_aliases: 0, strings: ["save_state.dat", "wb"], imports: ["fopen", "fwrite", "fclose"], offsets: ["0x10", "0x14", "0x1C"], globals: [] },
+        { id: "0x140001610", name: "sub_140001610", hop: 1, relation: "callee", is_hub: false, caller_count: 1, icf_aliases: 0, indirect_cliffs: 0, strings: ["[EVENT] Player health reached 0 -> Respawn triggered"], imports: ["printf"], offsets: ["0x10", "0x14", "0x18"], vtable_slots: [], globals: ["g_player_state (0x140008020)"] },
+        { id: "0x140001200", name: "sub_140001200", hop: 1, relation: "caller", is_hub: false, caller_count: 1, icf_aliases: 0, indirect_cliffs: 0, strings: ["[SIM] Tick #%d pos=(%.1f, %.1f) hp=%.1f"], imports: ["printf"], offsets: ["0x00", "0x04", "0x10"], vtable_slots: [], globals: ["g_player_state (0x140008020)"] },
+        { id: "0x140001500", name: "sub_140001500", hop: 2, relation: "lateral", is_hub: false, caller_count: 1, icf_aliases: 0, indirect_cliffs: 0, strings: [], imports: ["sin", "cos", "sqrt"], offsets: ["0x00", "0x04", "0x08"], vtable_slots: [], globals: [] },
+        { id: "0x140001780", name: "sub_140001780", hop: 2, relation: "callee", is_hub: false, caller_count: 1, icf_aliases: 0, indirect_cliffs: 0, strings: ["save_state.dat", "wb"], imports: ["fopen", "fwrite", "fclose"], offsets: ["0x10", "0x14", "0x1C"], vtable_slots: [], globals: [] }
       ],
       edges: [
         { from: "0x140001200", to: "0x140001420", type: "calls" },
         { from: "0x140001420", to: "0x140001610", type: "calls" },
         { from: "0x140001200", to: "0x140001500", type: "calls" },
-        { from: "0x140001610", to: "0x140001780", type: "calls" },
+        { from: "0x140001610", to: "0x140001780", type: "calls" }
       ]
+    };
+
+    const state = {
+      liveMode: false,
+      status: null,
+      workspace: null,
+      activeBundlePath: null,
+      currentData: null,
+      currentPacket: null,
+      layout: [],
+      selectedId: null,
+      toastTimer: null,
     };
 
     const canvas = document.getElementById("graphCanvas");
     const ctx = canvas.getContext("2d");
-    let currentBundle = null;
-    let layout = [];
-    let selectedId = null;
 
     function esc(str) {
       return String(str ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
+    function showToast(msg, isError = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.className = "toast show" + (isError ? " err" : "");
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => { el.className = "toast"; }, 2800);
+    }
+
+    async function apiJson(url, options = {}) {
+      const res = await fetch(url, options);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    function synthesizeClientPacket(data) {
+      if (!data || typeof data !== "object") {
+        return { prompt: "", estimated_tokens: 0, needs_ai: false };
+      }
+      const schema = String(data.schema || "");
+      const lines = [];
+      let needsAi = true;
+
+      if (schema === "six-degrees-ida/v1") {
+        const nodes = data.nodes || [];
+        const rootNode = nodes.find((n) => n.id === data.root) || nodes[0] || {};
+        const sum = data.summary || {};
+        const ls = sum.local_suggestion || {};
+        needsAi = ls.needs_ai !== undefined ? Boolean(ls.needs_ai) : true;
+        lines.push(`Binary: ${data.binary || "binary"} | Target: ${rootNode.name || data.root} (${data.root || ""})`);
+        lines.push(`Local Confidence: ${String(sum.confidence || "unknown").toUpperCase()} | Escalation: ${(ls.ai_reasons || []).join(", ") || "manual"}`);
+        lines.push("", "Neighborhood Roles:");
+        const roles = (sum.top_roles || []).slice(0, 3);
+        if (roles.length) {
+          for (const r of roles) {
+            lines.push(`- ${r.domain}: ${(Number(r.probability || 0) * 100).toFixed(1)}% (${(r.evidence || []).slice(0, 3).join(", ")})`);
+          }
+        } else {
+          lines.push("- None");
+        }
+        lines.push("", "Shared Struct Offsets:");
+        const offs = (sum.shared_offsets || []).slice(0, 6);
+        if (offs.length) {
+          for (const o of offs) lines.push(`- +${o.offset} (touched by ${(o.touched_by || []).length} fns)`);
+        } else {
+          lines.push("- None");
+        }
+        const globs = (sum.shared_globals || []).slice(0, 5);
+        if (globs.length) {
+          lines.push("", "Shared Globals:");
+          for (const g of globs) lines.push(`- ${g.global}`);
+        }
+        const hop1 = nodes.filter((n) => n.hop === 1).slice(0, 6);
+        if (hop1.length) {
+          lines.push("", "Informative Hop-1 Neighbors:");
+          for (const n of hop1) {
+            const parts = [];
+            if ((n.imports || []).length) parts.push("apis=" + n.imports.slice(0, 5).join(","));
+            if ((n.strings || []).length) parts.push("strs=" + n.strings.slice(0, 2).map((s) => `"${String(s).slice(0, 40)}"`).join(" | "));
+            lines.push(`- ${n.name} (${n.id}) [${n.relation || ""}]${parts.length ? ": " + parts.join("; ") : ""}`);
+          }
+        }
+        const pseudo = String(rootNode.pseudocode || "// Pseudocode unavailable").trim().slice(0, 1200);
+        lines.push("", "Root Pseudocode:", "```c", pseudo, "```");
+        lines.push("", 'Respond ONLY with compact JSON: {"suggested_name": "snake_or_camel_name", "summary_comment": "1-sentence role", "struct_fields": {"0xOFF": "field_name"}}');
+      } else if (schema.startsWith("six-degrees-ida-map")) {
+        const sum = data.summary || {};
+        needsAi = Number(sum.needs_ai_count ?? 1) > 0;
+        lines.push(`Mode: map | Binary: ${data.binary || "binary"} | Mapped: ${sum.mapped_functions_total || 0} (local=${sum.solved_locally_count || 0}, needs_ai=${sum.needs_ai_count || 0})`);
+        for (const [dom, items] of Object.entries(data.top_by_domain || {}).slice(0, 5)) {
+          const topStr = (items || []).slice(0, 3).map((i) => `${i.name} (${i.id}, ${i.confidence})`).join(", ");
+          lines.push(`- ${dom}: ${topStr}`);
+        }
+      } else if (schema.startsWith("six-degrees-hunt")) {
+        lines.push(`Mode: hunt | Binary: ${data.binary || "binary"} | Keywords: ${(data.keywords || []).join(", ")}`);
+        lines.push(`Anchors: ${data.anchors_found || 0} | Functions Reached: ${data.total_functions_reached || 0}`);
+        for (const fn of (data.top_functions || []).slice(0, 8)) {
+          lines.push(`- ${fn.name} (${fn.id}) score=${fn.score} hits=${fn.anchor_hits}`);
+        }
+      } else if (schema.startsWith("six-degrees-dump-hunt")) {
+        const sum = data.summary || {};
+        lines.push(`Mode: dump_hunt | Format: ${data.format || ""} | Keywords: ${(data.keywords || []).join(", ")}`);
+        lines.push(`Indexed: ${sum.total_types || 0} types, ${sum.total_methods || 0} methods | Matches: ${sum.total_matches || 0}`);
+        for (const m of (data.matches || []).slice(0, 10)) {
+          lines.push(`- [${m.kind}] ${m.name}${m.va ? " @ " + m.va : ""} score=${m.score}`);
+        }
+      } else if (schema.startsWith("six-degrees-dump-context")) {
+        const t = data.target || {};
+        const ti = data.type_info || {};
+        lines.push(`Mode: dump_context | Target: ${t.full_name || t.name || ""} (${t.va || "N/A"})`);
+        if ((ti.bases || []).length) lines.push("Bases: " + ti.bases.slice(0, 6).join(", "));
+        for (const f of (ti.fields || []).slice(0, 8)) {
+          lines.push(`- ${f.name}: ${f.type_name}${f.offset ? " +" + f.offset : ""}`);
+        }
+        for (const s of (ti.sibling_methods || []).slice(0, 8)) {
+          lines.push(`- sibling: ${s.name}${s.va ? " (" + s.va + ")" : ""}`);
+        }
+      } else {
+        lines.push(JSON.stringify(data, null, 2).slice(0, 2000));
+      }
+
+      let prompt = lines.join("\n").trim();
+      if (prompt.length > 2400) prompt = prompt.slice(0, 2380).trimEnd() + "\n... [truncated]";
+      return {
+        prompt,
+        estimated_tokens: Math.max(1, Math.floor(prompt.length / 4)),
+        needs_ai: needsAi,
+      };
+    }
+
+    function setActivePacket(pkt) {
+      state.currentPacket = pkt || { prompt: "", estimated_tokens: 0, needs_ai: false };
+      const tok = Number(state.currentPacket.estimated_tokens || 0);
+      document.getElementById("packetTokensBadge").textContent = `~${tok} tok`;
+      document.getElementById("packetPreviewBox").textContent = state.currentPacket.prompt || "// Empty packet";
+      const needsEl = document.getElementById("packetNeedsAiChip");
+      const needs = Boolean(state.currentPacket.needs_ai);
+      needsEl.textContent = `needs_ai: ${needs}`;
+      needsEl.className = "chip " + (needs ? "chip-amber" : "chip-green");
+    }
+
+    function copyText(text, okMessage) {
+      if (!text) {
+        showToast("Nothing to copy", true);
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          () => showToast(okMessage),
+          () => fallbackCopy(text, okMessage)
+        );
+      } else {
+        fallbackCopy(text, okMessage);
+      }
+    }
+
+    function fallbackCopy(text, okMessage) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        showToast(okMessage);
+      } catch (err) {
+        showToast("Copy failed: " + err.message, true);
+      } finally {
+        document.body.removeChild(ta);
+      }
+    }
+
+    function configuredDisasmBinary() {
+      const val = document.getElementById("disasmBinaryInput").value.trim();
+      if (val) return val;
+      const d = state.currentData;
+      if (d && d.binary) return String(d.binary);
+      return "";
+    }
+
+    function switchMainView(viewId) {
+      for (const id of ["viewKhop", "viewMap", "viewTriage"]) {
+        document.getElementById(id).classList.toggle("active", id === viewId);
+      }
+    }
+
+    /* ---------------- k-Hop View & Canvas ---------------- */
     function computeLayout(bundle) {
       const w = canvas.clientWidth || 720;
-      const h = canvas.clientHeight || 420;
+      const h = canvas.clientHeight || 430;
       canvas.width = w;
       canvas.height = h;
       const cx = w / 2, cy = h / 2;
 
       const byHop = {};
       let maxHop = 1;
-      for (const n of bundle.nodes) {
-        (byHop[n.hop] ||= []).push(n);
-        if (n.hop > maxHop) maxHop = n.hop;
+      for (const n of (bundle.nodes || [])) {
+        const hop = Number(n.hop || 0);
+        (byHop[hop] ||= []).push(n);
+        if (hop > maxHop) maxHop = hop;
       }
       const ringStep = maxHop >= 3 ? 0.145 : 0.22;
 
@@ -209,37 +714,40 @@
             node: n,
             x: cx + Math.cos(angle) * radius,
             y: cy + Math.sin(angle) * radius,
-            r: hop === 0 ? 28 : 22,
+            r: hop === 0 ? 27 : 21,
           });
         });
       }
       return positions;
     }
 
-    function draw() {
-      if (!currentBundle) return;
+    function drawGraph() {
+      const bundle = state.currentData;
+      if (!bundle || bundle.schema !== "six-degrees-ida/v1") return;
       const w = canvas.width, h = canvas.height;
       ctx.fillStyle = "#070b12";
       ctx.fillRect(0, 0, w, h);
 
-      // Concentric hop rings
       const cx = w / 2, cy = h / 2;
-      const maxHop = Math.max(1, ...(currentBundle.nodes || []).map((n) => n.hop || 0));
+      const maxHop = Math.max(1, ...(bundle.nodes || []).map((n) => Number(n.hop || 0)));
       const ringStep = maxHop >= 3 ? 0.145 : 0.22;
-      [1, 2, 3].forEach((hop) => {
+      for (let hop = 1; hop <= Math.max(2, maxHop); hop++) {
         const rad = Math.min(w, h) * (ringStep * hop);
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.1)";
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.11)";
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
         ctx.arc(cx, cy, rad, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
-      });
+        ctx.fillStyle = "rgba(143, 161, 191, 0.45)";
+        ctx.font = "10px ui-monospace, monospace";
+        ctx.textAlign = "left";
+        ctx.fillText(`H${hop}`, cx + 4, cy - rad + 11);
+      }
 
-      const posMap = Object.fromEntries(layout.map((p) => [p.node.id, p]));
+      const posMap = Object.fromEntries(state.layout.map((p) => [p.node.id, p]));
 
-      // Directional edges (caller -> callee)
-      for (const e of currentBundle.edges) {
+      for (const e of (bundle.edges || [])) {
         const a = posMap[e.from], b = posMap[e.to];
         if (!a || !b) continue;
         const dx = b.x - a.x, dy = b.y - a.y;
@@ -248,15 +756,27 @@
         const x1 = a.x + ux * a.r, y1 = a.y + uy * a.r;
         const x2 = b.x - ux * (b.r + 3), y2 = b.y - uy * (b.r + 3);
 
-        ctx.strokeStyle = "rgba(143, 161, 191, 0.45)";
-        ctx.fillStyle = "rgba(143, 161, 191, 0.75)";
+        const etype = String(e.type || "calls");
+        if (etype === "tail_call") {
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+          ctx.fillStyle = "rgba(56, 189, 248, 0.9)";
+          ctx.setLineDash([6, 4]);
+        } else if (etype === "slot_call") {
+          ctx.strokeStyle = "rgba(167, 139, 250, 0.9)";
+          ctx.fillStyle = "rgba(167, 139, 250, 0.95)";
+          ctx.setLineDash([2, 4]);
+        } else {
+          ctx.strokeStyle = "rgba(143, 161, 191, 0.48)";
+          ctx.fillStyle = "rgba(143, 161, 191, 0.78)";
+          ctx.setLineDash([]);
+        }
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(x1, y1);
         ctx.lineTo(x2, y2);
         ctx.stroke();
+        ctx.setLineDash([]);
 
-        // Arrowhead at target end
         const headLen = 7;
         const ang = Math.atan2(dy, dx);
         ctx.beginPath();
@@ -267,12 +787,23 @@
         ctx.fill();
       }
 
-      // Nodes
       const hopColors = ["#38bdf8", "#34d399", "#a78bfa", "#fbbf24"];
-      for (const p of layout) {
+      for (const p of state.layout) {
         const isHub = Boolean(p.node.is_hub);
-        const col = isHub ? "#fbbf24" : hopColors[Math.min(p.node.hop, hopColors.length - 1)];
-        const isSel = p.node.id === selectedId;
+        const cliffs = Number(p.node.indirect_cliffs || 0);
+        const col = isHub ? "#fbbf24" : hopColors[Math.min(Number(p.node.hop || 0), hopColors.length - 1)];
+        const isSel = p.node.id === state.selectedId;
+
+        if (cliffs > 0) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r + 5, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(248, 113, 113, 0.85)";
+          ctx.lineWidth = 2;
+          ctx.setLineDash([3, 3]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
         ctx.fillStyle = isSel ? col : "#121826";
@@ -286,112 +817,848 @@
         ctx.fillStyle = isSel ? "#06111d" : "#e6edf7";
         ctx.font = "bold 11px ui-monospace, monospace";
         ctx.textAlign = "center";
-        ctx.fillText(isHub ? "HUB" : `H${p.node.hop}`, p.x, p.y + 4);
+        ctx.fillText(isHub ? "HUB" : `H${p.node.hop ?? 0}`, p.x, p.y + 4);
 
         ctx.fillStyle = "#e6edf7";
-        ctx.font = "12px Segoe UI, sans-serif";
-        ctx.fillText(p.node.name, p.x, p.y + p.r + 15);
+        ctx.font = "11px Segoe UI, sans-serif";
+        const label = String(p.node.name || p.node.id || "");
+        ctx.fillText(label.length > 26 ? label.slice(0, 24) + ".." : label, p.x, p.y + p.r + 14);
       }
     }
 
     function inspectNode(node) {
-      selectedId = node.id;
+      state.selectedId = node.id;
       const box = document.getElementById("nodeInspector");
       const badges = [];
       if (node.relation) badges.push(`<span class="chip chip-cyan">${esc(node.relation)}</span>`);
-      if (node.is_hub) badges.push(`<span class="chip chip-amber">HUB (${node.caller_count || "60+"}+ callers · terminal)</span>`);
-      if (node.icf_aliases > 0) badges.push(`<span class="chip chip-amber">ICF +${node.icf_aliases} aliases</span>`);
-      const strs = (node.strings || []).map((s) => `<span class="chip chip-amber">"${esc(s)}"</span>`).join("");
+      if (node.is_hub) badges.push(`<span class="chip chip-amber">HUB (${esc(node.caller_count || "60+")}+ callers · terminal)</span>`);
+      if (Number(node.icf_aliases || 0) > 0) badges.push(`<span class="chip chip-amber">ICF +${esc(node.icf_aliases)} aliases</span>`);
+      if (Number(node.indirect_cliffs || 0) > 0) badges.push(`<span class="chip chip-red">CLIFF:${esc(node.indirect_cliffs)}</span>`);
+
       const imps = (node.imports || []).map((i) => `<span class="chip chip-green">${esc(i)}</span>`).join("");
+      const strs = (node.strings || []).map((s) => `<span class="chip chip-amber">"${esc(s)}"</span>`).join("");
       const globs = (node.globals || []).map((g) => `<span class="chip chip-cyan">${esc(g)}</span>`).join("");
       const offs = (node.offsets || []).map((o) => `<span class="chip chip-violet">+${esc(o)}</span>`).join("");
+      const vslots = (node.vtable_slots || []).map((v) => `<span class="chip chip-violet">vslot:${esc(v)}</span>`).join("");
+
+      const bin = configuredDisasmBinary();
+      const canJump = state.liveMode && Boolean(bin) && node.id && node.id !== state.currentData?.root;
+      const jumpBtn = canJump
+        ? `<button class="btn btn-sm btn-primary" data-action="jump-khop" data-va="${esc(node.id)}">Jump / Re-center k-Hop</button>`
+        : "";
+
       box.innerHTML = `
         <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;">
-          <div><strong>${esc(node.name)}</strong> <span style="color:var(--muted);font-size:0.8rem">(${esc(node.id)} · Hop ${node.hop})</span></div>
-          <div class="chips">${badges.join("")}${imps || '<span class="chip">No direct imports</span>'}${strs}${globs}${offs}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div><strong>${esc(node.name)}</strong> <span style="color:var(--muted);font-size:0.78rem">(${esc(node.id)} · Hop ${esc(node.hop)})</span></div>
+            ${jumpBtn}
+          </div>
+          <div class="chips">${badges.join("")}${imps || '<span class="chip">No direct imports</span>'}${strs}${globs}${offs}${vslots}</div>
         </div>
       `;
-      draw();
+      drawGraph();
     }
 
-    function loadBundle(bundle) {
-      currentBundle = bundle;
-      layout = computeLayout(bundle);
+    function renderKhopView(bundle) {
+      switchMainView("viewKhop");
+      document.getElementById("khopHeaderMeta").textContent = `${bundle.binary || "binary"} · root ${bundle.root || ""}`;
+      state.layout = computeLayout(bundle);
 
-      const rolesBox = document.getElementById("rolesBox");
-      const conf = (bundle.summary?.confidence || "unknown").toUpperCase();
-      const rawScore = bundle.summary?.total_raw_score;
+      const sum = bundle.summary || {};
+      const nodes = bundle.nodes || [];
+      const conf = String(sum.confidence || "unknown").toUpperCase();
+      const rawScore = sum.total_raw_score;
       const effHops = bundle.effective_hops ?? bundle.max_hops ?? 2;
       const hopText = bundle.adaptive_expanded ? `${effHops} hops (adaptive)` : `${effHops} hops`;
       const confColor = conf === "HIGH" ? "#34d399" : conf === "MEDIUM" ? "#38bdf8" : conf === "LOW" ? "#fbbf24" : "#8fa1bf";
-      const metaBar = `
-        <div class="chips" style="margin-bottom:10px;">
+
+      document.getElementById("rolesBox").innerHTML = `
+        <div class="chips" style="margin-bottom:8px;">
           <span class="chip" style="border-color:${confColor};color:${confColor};">Confidence: ${esc(conf)}${rawScore != null ? ` (${Number(rawScore).toFixed(2)})` : ""}</span>
-          <span class="chip">${esc(hopText)} · ${bundle.summary?.node_count ?? bundle.nodes.length} nodes</span>
+          <span class="chip">${esc(hopText)} · ${esc(sum.node_count ?? nodes.length)} nodes · ${esc(sum.edge_count ?? (bundle.edges || []).length)} edges</span>
         </div>
-      `;
-      rolesBox.innerHTML = metaBar + (bundle.summary?.top_roles || []).map((r) => `
+      ` + (sum.top_roles || []).map((r) => `
         <div class="role-row">
-          <div class="role-top"><span>${esc(r.domain)}</span><strong>${(r.probability * 100).toFixed(1)}%</strong></div>
-          <div class="bar"><div class="bar-fill" style="width:${(r.probability * 100).toFixed(1)}%"></div></div>
+          <div class="role-top"><span>${esc(r.domain)}</span><strong>${(Number(r.probability || 0) * 100).toFixed(1)}%</strong></div>
+          <div class="bar"><div class="bar-fill" style="width:${(Number(r.probability || 0) * 100).toFixed(1)}%"></div></div>
           <div class="ev">${(r.evidence || []).map(esc).join(" · ")}</div>
         </div>
       `).join("");
 
-      const suggestionBox = document.getElementById("suggestionBox");
-      const sug = bundle.summary?.local_suggestion;
+      const sug = sum.local_suggestion;
+      const sugBox = document.getElementById("suggestionBox");
       if (sug) {
         const statusChip = sug.needs_ai
           ? `<span class="chip chip-amber">AI Escalation: ${esc((sug.ai_reasons || []).join(", ") || "recommended")}</span>`
           : `<span class="chip chip-green">Solved Locally ($0)</span>`;
         const nameLine = sug.suggested_name ? `<div><strong>Suggested Name:</strong> <code>${esc(sug.suggested_name)}</code></div>` : "";
-        suggestionBox.innerHTML = `<div class="suggestion-box">${nameLine}<div class="ev">${esc(sug.comment || "")}</div><div class="chips">${statusChip}</div></div>`;
+        sugBox.innerHTML = `<div class="suggestion-box">${nameLine}<div class="ev">${esc(sug.comment || "")}</div><div class="chips">${statusChip}</div></div>`;
       } else {
-        suggestionBox.innerHTML = "";
+        sugBox.innerHTML = "";
       }
 
-      const offsetsBox = document.getElementById("offsetsBox");
-      const nodeCount = bundle.summary?.node_count ?? bundle.nodes.length;
-      offsetsBox.innerHTML = (bundle.summary?.shared_offsets || []).map((o) => {
+      const nodeCount = sum.node_count ?? nodes.length;
+      document.getElementById("offsetsBox").innerHTML = (sum.shared_offsets || []).map((o) => {
         const hdrTag = (nodeCount > 10 && o.header_like) ? " hdr?" : "";
-        return `<span class="chip chip-violet" title="${esc((o.touched_by || []).join(', '))}">+${esc(o.offset)}${hdrTag} (${(o.touched_by || []).length} fns)</span>`;
+        return `<span class="chip chip-violet" title="${esc((o.touched_by || []).join(", "))}">+${esc(o.offset)}${hdrTag} (${esc((o.touched_by || []).length)} fns)</span>`;
       }).join("") || '<span class="chip">None</span>';
 
-      const globalsBox = document.getElementById("globalsBox");
-      globalsBox.innerHTML = (bundle.summary?.shared_globals || []).map((g) =>
-        `<span class="chip chip-cyan" title="${esc((g.touched_by || []).join(', '))}">${esc(g.global)} (${(g.touched_by || []).length} fns)</span>`
+      document.getElementById("abiProfileBadge").textContent = sum.abi_profile ? `ABI: ${sum.abi_profile}` : "";
+      const vslots = sum.vtable_slots || [];
+      document.getElementById("vtableBox").innerHTML = vslots.map((vs) => {
+        const isVerified = vs.confidence === "verified_abi";
+        const cls = isVerified ? "chip-green" : "chip-amber";
+        const slotTxt = vs.slot != null ? `slot[${vs.slot}] ` : "";
+        const roleTxt = vs.role ? ` (${vs.role})` : "";
+        return `<span class="chip ${cls}" title="${esc((vs.touched_by || []).join(", "))}">${esc(slotTxt)}+${esc(vs.offset)}${esc(roleTxt)} · ${esc(vs.confidence || "heuristic_slot")}</span>`;
+      }).join("") || '<span class="chip">None</span>';
+
+      document.getElementById("globalsBox").innerHTML = (sum.shared_globals || []).map((g) =>
+        `<span class="chip chip-cyan" title="${esc((g.touched_by || []).join(", "))}">${esc(g.global)} (${esc((g.touched_by || []).length)} fns)</span>`
       ).join("") || '<span class="chip">None</span>';
 
-      const rootNode = bundle.nodes.find((n) => n.id === bundle.root) || bundle.nodes[0];
+      const rootNode = nodes.find((n) => n.id === bundle.root) || nodes[0];
       document.getElementById("pseudoBox").textContent = rootNode?.pseudocode || "// No pseudocode included in bundle";
       if (rootNode) inspectNode(rootNode);
+      else drawGraph();
     }
 
+    /* ---------------- Subsystem Map View ---------------- */
+    function renderMapView(bundle) {
+      switchMainView("viewMap");
+      const sum = bundle.summary || {};
+      const byDom = bundle.top_by_domain || {};
+      document.getElementById("mapHeaderMeta").textContent = `${bundle.binary || "binary"} · ${bundle.max_hops ?? 2} hops`;
+
+      const segChips = Object.entries(sum.segment_breakdown || {}).slice(0, 6)
+        .map(([seg, cnt]) => `<span class="chip">${esc(seg)}: ${esc(cnt)}</span>`).join("");
+
+      document.getElementById("mapSummaryStrip").innerHTML = `
+        <span class="chip chip-cyan">Seeds: ${esc(sum.seeds_used ?? 0)}</span>
+        <span class="chip chip-cyan">Mapped: ${esc(sum.mapped_functions_total ?? 0)}</span>
+        <span class="chip chip-green">Solved Locally ($0): ${esc(sum.solved_locally_count ?? 0)}</span>
+        <span class="chip chip-amber">Needs AI: ${esc(sum.needs_ai_count ?? 0)}</span>
+        ${segChips}
+      `;
+
+      const domEntries = Object.entries(byDom);
+      document.getElementById("mapDomainCards").innerHTML = domEntries.map(([dom, items]) => {
+        const totalCnt = (sum.domain_candidate_counts && sum.domain_candidate_counts[dom]) ?? items.length;
+        return `
+          <div class="stat-card" data-scroll-dom="${esc(dom)}">
+            <div class="stat-card-title">${esc(dom)}</div>
+            <div class="stat-card-sub">${esc(totalCnt)} candidates · top ${esc(items.length)} shown</div>
+          </div>
+        `;
+      }).join("") || '<div class="ev">No mapped domains in bundle.</div>';
+
+      const canLive = state.liveMode && Boolean(configuredDisasmBinary());
+      document.getElementById("mapDomainTables").innerHTML = domEntries.map(([dom, items]) => `
+        <div class="card" data-dom-section="${esc(dom)}">
+          <h2><span>${esc(dom)}</span><span class="ev">${esc(items.length)} shown</span></h2>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr><th>VA</th><th>Name</th><th>Seg</th><th>Prob</th><th>Conf</th><th>Suggestion / Evidence</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                ${items.map((fn) => {
+                  const pct = (Number(fn.probability || 0) * 100).toFixed(1) + "%";
+                  const confCls = fn.confidence === "high" ? "chip-green" : fn.confidence === "medium" ? "chip-cyan" : "chip-amber";
+                  const sugTxt = fn.suggested_name ? `<code>${esc(fn.suggested_name)}</code> · ` : "";
+                  const evTxt = (fn.evidence || []).slice(0, 2).map(esc).join(" · ");
+                  const btn = canLive
+                    ? `<button class="btn btn-sm btn-primary" data-action="jump-khop" data-va="${esc(fn.id)}">Extract k-Hop</button>`
+                    : `<button class="btn btn-sm" data-action="copy-va" data-va="${esc(fn.id)}">Copy VA</button>`;
+                  return `
+                    <tr>
+                      <td><code>${esc(fn.id)}</code></td>
+                      <td><strong>${esc(fn.name)}</strong></td>
+                      <td>${esc(fn.segment || "")}</td>
+                      <td>${esc(pct)}</td>
+                      <td><span class="chip ${confCls}">${esc(fn.confidence || "")}</span></td>
+                      <td>${sugTxt}<span class="ev">${evTxt}</span></td>
+                      <td>${btn}</td>
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    /* ---------------- Hunt & Dump Triage View ---------------- */
+    function renderTriageView(data) {
+      switchMainView("viewTriage");
+      const schema = String(data.schema || "");
+      const body = document.getElementById("triageBody");
+      const canDisasm = state.liveMode && Boolean(configuredDisasmBinary());
+      const canDump = state.liveMode && Boolean(document.getElementById("dumpPathInput").value.trim() || (data.source && !schema.startsWith("six-degrees-hunt")));
+
+      if (schema.startsWith("six-degrees-hunt")) {
+        document.getElementById("triageTitle").textContent = "Keyword Neighborhood Hunt (Disassembler)";
+        document.getElementById("triageMeta").textContent = `${data.binary || "binary"} · keywords: ${(data.keywords || []).join(", ")}`;
+        const topFns = data.top_functions || [];
+        const anchors = data.anchors || [];
+        const globs = data.shared_globals || [];
+        const offs = data.shared_offsets || [];
+
+        body.innerHTML = `
+          <div class="summary-strip">
+            <span class="chip chip-cyan">Anchors: ${esc(data.anchors_found ?? anchors.length)}</span>
+            <span class="chip chip-green">Functions Reached: ${esc(data.total_functions_reached ?? topFns.length)}</span>
+            ${(data.keywords || []).map((k) => `<span class="chip chip-amber">${esc(k)}</span>`).join("")}
+          </div>
+          ${globs.length ? `<div><div class="field-lbl">Shared Globals</div><div class="chips">${globs.map((g) => `<span class="chip chip-cyan">${esc(g.global)} (${esc((g.touched_by || []).length)})</span>`).join("")}</div></div>` : ""}
+          ${offs.length ? `<div><div class="field-lbl">Shared Offsets</div><div class="chips">${offs.map((o) => `<span class="chip chip-violet">+${esc(o.offset)} (${esc((o.touched_by || []).length)})</span>`).join("")}</div></div>` : ""}
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>VA</th><th>Function</th><th>Seg</th><th>Score</th><th>Hits</th><th>Evidence &amp; Landmarks</th><th>Action</th></tr></thead>
+              <tbody>
+                ${topFns.map((fn) => {
+                  const actionBtn = canDisasm
+                    ? `<button class="btn btn-sm btn-primary" data-action="jump-khop" data-va="${esc(fn.id)}">Extract k-Hop</button>`
+                    : `<button class="btn btn-sm" data-action="copy-va" data-va="${esc(fn.id)}">Copy VA</button>`;
+                  const lm = []
+                    .concat((fn.strings || []).map((s) => `"${s}"`))
+                    .concat(fn.imports || [])
+                    .slice(0, 4).map(esc).join(" · ");
+                  return `
+                    <tr>
+                      <td><code>${esc(fn.id)}</code></td>
+                      <td><strong>${esc(fn.name)}</strong></td>
+                      <td>${esc(fn.segment || "")}</td>
+                      <td>${esc(fn.score)}</td>
+                      <td>${esc(fn.anchor_hits)}</td>
+                      <td><div class="ev">${(fn.evidence || []).slice(0, 2).map(esc).join(" · ")}</div>${lm ? `<div class="ev">${lm}</div>` : ""}</td>
+                      <td>${actionBtn}</td>
+                    </tr>
+                  `;
+                }).join("") || '<tr><td colspan="7" class="ev">No converging functions found.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+          ${anchors.length ? `
+            <div>
+              <div class="field-lbl">Matched Anchors (${esc(anchors.length)} shown)</div>
+              <div class="chips">${anchors.map((a) => `<span class="chip">${esc(a.kind)}: ${esc(a.label)} (${esc(a.ea)})</span>`).join("")}</div>
+            </div>
+          ` : ""}
+        `;
+        return;
+      }
+
+      if (schema.startsWith("six-degrees-dump-hunt")) {
+        const sum = data.summary || {};
+        const matches = data.matches || [];
+        document.getElementById("triageTitle").textContent = "Dump Keyword Hunt";
+        document.getElementById("triageMeta").textContent = `${data.source || ""} (${data.format || ""})`;
+
+        body.innerHTML = `
+          <div class="summary-strip">
+            <span class="chip chip-cyan">Types: ${esc(sum.total_types ?? 0)}</span>
+            <span class="chip chip-cyan">Methods: ${esc(sum.total_methods ?? 0)}</span>
+            <span class="chip chip-cyan">Strings: ${esc(sum.total_strings ?? 0)}</span>
+            <span class="chip chip-green">Total Matches: ${esc(sum.total_matches ?? matches.length)}</span>
+            ${(data.keywords || []).map((k) => `<span class="chip chip-amber">${esc(k)}</span>`).join("")}
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Kind</th><th>Name</th><th>VA</th><th>Namespace</th><th>Score</th><th>Fields Preview</th><th>Actions</th></tr></thead>
+              <tbody>
+                ${matches.map((m) => {
+                  const targetRef = m.va || m.type_name || m.name;
+                  const inspectBtn = canDump
+                    ? `<button class="btn btn-sm" data-action="inspect-dump" data-source="${esc(data.source || "")}" data-target="${esc(targetRef)}">Inspect in Dump</button>`
+                    : "";
+                  const khopBtn = m.va
+                    ? (canDisasm
+                        ? `<button class="btn btn-sm btn-primary" data-action="jump-khop" data-va="${esc(m.va)}">Extract k-Hop</button>`
+                        : `<button class="btn btn-sm" data-action="copy-va" data-va="${esc(m.va)}">Copy VA</button>`)
+                    : "";
+                  return `
+                    <tr>
+                      <td><span class="chip chip-violet">${esc(m.kind)}</span></td>
+                      <td><strong>${esc(m.name)}</strong>${Number(m.icf_aliases || 0) > 0 ? ` <span class="chip chip-amber">ICF +${esc(m.icf_aliases)}</span>` : ""}</td>
+                      <td><code>${esc(m.va || "-")}</code></td>
+                      <td class="ev">${esc(m.namespace || "")}</td>
+                      <td>${esc(m.score)}</td>
+                      <td class="ev">${(m.fields_preview || []).map(esc).join("; ")}</td>
+                      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">${inspectBtn}${khopBtn}</div></td>
+                    </tr>
+                  `;
+                }).join("") || '<tr><td colspan="7" class="ev">No matches found.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        `;
+        return;
+      }
+
+      // six-degrees-dump-context/v1
+      const tgt = data.target || {};
+      const ti = data.type_info || {};
+      document.getElementById("triageTitle").textContent = "Dump Structural Context";
+      document.getElementById("triageMeta").textContent = `${data.source || ""} (${data.format || ""})`;
+
+      if (!data.found) {
+        body.innerHTML = `<div class="suggestion-box"><strong>Target not found:</strong> ${esc(tgt.name || "")}<div class="ev">${esc(data.error || "")}</div></div>`;
+        return;
+      }
+
+      const srcAttr = esc(data.source || "");
+      const makeTypeChips = (arr, cls) => (arr || []).map((name) =>
+        canDump
+          ? `<button class="chip chip-btn ${cls}" data-action="inspect-dump" data-source="${srcAttr}" data-target="${esc(name)}">${esc(name)}</button>`
+          : `<span class="chip ${cls}">${esc(name)}</span>`
+      ).join("") || '<span class="chip">None</span>';
+
+      const vaAction = tgt.va
+        ? (canDisasm
+            ? `<button class="btn btn-sm btn-primary" data-action="jump-khop" data-va="${esc(tgt.va)}">Extract k-Hop (${esc(tgt.va)})</button>`
+            : `<button class="btn btn-sm" data-action="copy-va" data-va="${esc(tgt.va)}">Copy VA (${esc(tgt.va)})</button>`)
+        : "";
+
+      body.innerHTML = `
+        <div class="suggestion-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <span class="chip chip-violet">${esc(tgt.kind || "target")}</span>
+              <strong>${esc(tgt.full_name || tgt.name || "")}</strong>
+              ${tgt.va ? `<code>(${esc(tgt.va)})</code>` : ""}
+            </div>
+            ${vaAction}
+          </div>
+          <div class="chips">
+            <span class="chip">Namespace: ${esc(tgt.namespace || "(global)")}</span>
+            <span class="chip chip-amber">call_graph_available=False (metadata-only)</span>
+            ${Number(tgt.icf_aliases || 0) > 0 ? `<span class="chip chip-amber">ICF +${esc(tgt.icf_aliases)} aliases</span>` : ""}
+          </div>
+          ${tgt.signature ? `<code>${esc(tgt.signature)}</code>` : ""}
+        </div>
+
+        <div class="row-2">
+          <div class="card" style="padding:10px;">
+            <h2>Bases</h2>
+            <div class="chips">${makeTypeChips(ti.bases, "chip-cyan")}</div>
+          </div>
+          <div class="card" style="padding:10px;">
+            <h2>Derived Types</h2>
+            <div class="chips">${makeTypeChips(ti.derived_types, "chip-green")}</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="field-lbl">Fields (${esc(ti.total_fields ?? (ti.fields || []).length)})</div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Offset</th><th>Type</th><th>Name</th><th>Flags</th></tr></thead>
+              <tbody>
+                ${(ti.fields || []).map((f) => `
+                  <tr>
+                    <td><code>${esc(f.offset ? "+" + f.offset : "-")}</code></td>
+                    <td><code>${esc(f.type_name)}</code></td>
+                    <td><strong>${esc(f.name)}</strong></td>
+                    <td>${f.is_static ? '<span class="chip chip-amber">static</span>' : '<span class="ev">instance</span>'}</td>
+                  </tr>
+                `).join("") || '<tr><td colspan="4" class="ev">No fields recorded.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          <div class="field-lbl">Sibling Methods (${esc((ti.sibling_methods || []).length)} shown / ${esc(ti.total_methods ?? 0)} total)</div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Method</th><th>VA</th><th>Action</th></tr></thead>
+              <tbody>
+                ${(ti.sibling_methods || []).map((s) => {
+                  const ref = s.va || s.full_name || `${ti.name}.${s.name}`;
+                  const dBtn = canDump ? `<button class="btn btn-sm" data-action="inspect-dump" data-source="${srcAttr}" data-target="${esc(ref)}">Inspect in Dump</button>` : "";
+                  const kBtn = s.va
+                    ? (canDisasm
+                        ? `<button class="btn btn-sm btn-primary" data-action="jump-khop" data-va="${esc(s.va)}">Extract k-Hop</button>`
+                        : `<button class="btn btn-sm" data-action="copy-va" data-va="${esc(s.va)}">Copy VA</button>`)
+                    : "";
+                  return `
+                    <tr>
+                      <td><strong>${esc(s.name)}</strong>${Number(s.icf_aliases || 0) > 0 ? ` <span class="chip chip-amber">ICF +${esc(s.icf_aliases)}</span>` : ""}</td>
+                      <td><code>${esc(s.va || "-")}</code></td>
+                      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">${dBtn}${kBtn}</div></td>
+                    </tr>
+                  `;
+                }).join("") || '<tr><td colspan="3" class="ev">No sibling methods.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          <div class="field-lbl">Referenced By Types</div>
+          <div class="chips">
+            ${(ti.referenced_by_types || []).map((r) => {
+              const label = `${r.type}.${r.field}${r.offset ? " (+" + r.offset + ")" : ""}`;
+              return canDump
+                ? `<button class="chip chip-btn chip-violet" data-action="inspect-dump" data-source="${srcAttr}" data-target="${esc(r.type)}">${esc(label)}</button>`
+                : `<span class="chip chip-violet">${esc(label)}</span>`;
+            }).join("") || '<span class="chip">None</span>'}
+          </div>
+        </div>
+
+        ${data.recommended_next_command ? `<div><div class="field-lbl">Recommended Disassembler Command</div><pre>${esc(data.recommended_next_command)}</pre></div>` : ""}
+      `;
+    }
+
+    function loadBundle(data, packet = null, bannerLabel = null) {
+      state.currentData = data;
+      const schema = String(data?.schema || "");
+      const pkt = packet || synthesizeClientPacket(data);
+      setActivePacket(pkt);
+
+      const banner = document.getElementById("activeBanner");
+      if (bannerLabel) {
+        banner.textContent = bannerLabel;
+      } else {
+        const src = data?.binary || data?.source || "bundle";
+        banner.textContent = `${schema || "json"} · ${src}${data?.root ? " · " + data.root : ""}`;
+      }
+
+      if (schema === "six-degrees-ida/v1") {
+        renderKhopView(data);
+      } else if (schema.startsWith("six-degrees-ida-map")) {
+        renderMapView(data);
+      } else {
+        renderTriageView(data);
+      }
+    }
+
+    /* ---------------- Live Workbench API Integration ---------------- */
+    function renderStatus(st) {
+      state.status = st;
+      state.liveMode = true;
+
+      const connPill = document.getElementById("connPill");
+      connPill.className = "pill pill-live";
+      document.getElementById("connText").textContent = "Live Workbench";
+      document.getElementById("liveOnlyNotice").style.display = "none";
+
+      const b = st.backends || {};
+      const pills = [
+        { label: "Dump", ok: Boolean(b.dump?.available) },
+        { label: "IDA", ok: Boolean(b.ida?.available) },
+        { label: "Ghidra", ok: Boolean(b.ghidra?.available) },
+      ];
+      document.getElementById("backendPills").innerHTML = pills.map((p) =>
+        `<span class="pill ${p.ok ? "pill-ok" : "pill-off"}"><span class="pill-dot"></span>${esc(p.label)}</span>`
+      ).join("");
+
+      const abiSel = document.getElementById("disasmAbiSelect");
+      const currentAbi = abiSel.value;
+      const profiles = st.abi_profiles || [];
+      abiSel.innerHTML = `<option value="">Default</option>` + profiles.map((p) =>
+        `<option value="${esc(p)}">${esc(p)}</option>`
+      ).join("");
+      if (currentAbi && profiles.includes(currentAbi)) abiSel.value = currentAbi;
+
+      const sess = st.session || {};
+      const sBox = document.getElementById("warmSessionBox");
+      if (sess.active) {
+        sBox.innerHTML = `
+          <div>Warm Session: <strong style="color:var(--green)">${esc(String(sess.backend || "").toUpperCase())} ACTIVE</strong></div>
+          <div style="word-break:break-all;">Binary: <code>${esc(sess.binary || "")}</code></div>
+          ${sess.abi ? `<div>ABI: <code>${esc(sess.abi)}</code></div>` : ""}
+        `;
+      } else {
+        sBox.innerHTML = `<div>Warm Session: <strong>Idle</strong></div>`;
+      }
+    }
+
+    function renderWorkspaceList() {
+      const ws = state.workspace;
+      const container = document.getElementById("workspaceGroups");
+      if (!ws) {
+        container.innerHTML = `<div class="ev">Workspace not scanned.</div>`;
+        return;
+      }
+      const q = document.getElementById("workspaceFilter").value.trim().toLowerCase();
+      const match = (item) => !q || `${item.name} ${item.relpath} ${item.summary_preview || ""}`.toLowerCase().includes(q);
+
+      const bundles = (ws.bundles || []).filter(match);
+      const groups = [
+        { title: "k-Hop Bundles", items: bundles.filter((b) => b.schema === "six-degrees-ida/v1") },
+        { title: "Subsystem Maps", items: bundles.filter((b) => b.schema.startsWith("six-degrees-ida-map")) },
+        { title: "Keyword Hunts", items: bundles.filter((b) => b.schema.startsWith("six-degrees-hunt")) },
+        { title: "Dump Triages", items: bundles.filter((b) => b.schema.startsWith("six-degrees-dump-")) },
+      ];
+
+      let html = "";
+      for (const g of groups) {
+        if (!g.items.length) continue;
+        html += `<div><div class="ws-group-title">${esc(g.title)} (${esc(g.items.length)})</div><div style="display:flex;flex-direction:column;gap:4px;">`;
+        for (const it of g.items) {
+          const activeCls = state.activeBundlePath === it.relpath ? " active" : "";
+          html += `
+            <button class="ws-item${activeCls}" data-action="open-bundle" data-relpath="${esc(it.relpath)}">
+              <div class="ws-item-name">${esc(it.relpath)}</div>
+              <div class="ws-item-meta">${esc(it.summary_preview || it.schema)}</div>
+            </button>
+          `;
+        }
+        html += `</div></div>`;
+      }
+
+      const dumps = (ws.dumps || []).filter(match);
+      if (dumps.length) {
+        html += `<div><div class="ws-group-title">Dumps (${esc(dumps.length)})</div><div class="chips">` +
+          dumps.map((d) => `<button class="chip chip-btn chip-amber" data-action="select-dump" data-relpath="${esc(d.relpath)}">${esc(d.relpath)}</button>`).join("") +
+          `</div></div>`;
+      }
+
+      const bins = (ws.binaries || []).filter(match);
+      if (bins.length) {
+        html += `<div><div class="ws-group-title">Binaries (${esc(bins.length)})</div><div class="chips">` +
+          bins.map((b) => `<button class="chip chip-btn chip-cyan" data-action="select-binary" data-relpath="${esc(b.relpath)}">${esc(b.relpath)}</button>`).join("") +
+          `</div></div>`;
+      }
+
+      container.innerHTML = html || `<div class="ev">No matching files in workspace (${esc(ws.scanned_files || 0)} scanned).</div>`;
+    }
+
+    async function refreshStatus() {
+      const st = await apiJson("/api/status");
+      renderStatus(st);
+      return st;
+    }
+
+    async function refreshWorkspace() {
+      if (!state.liveMode) return;
+      const ws = await apiJson("/api/workspace");
+      state.workspace = ws;
+
+      document.getElementById("dumpOptionsList").innerHTML = (ws.dumps || []).map((d) => `<option value="${esc(d.relpath)}"></option>`).join("");
+      document.getElementById("binaryOptionsList").innerHTML = (ws.binaries || []).map((b) => `<option value="${esc(b.relpath)}"></option>`).join("");
+      document.getElementById("packOptionsList").innerHTML = (ws.domain_packs || []).map((p) => `<option value="${esc(p.relpath)}"></option>`).join("");
+
+      const dumpInput = document.getElementById("dumpPathInput");
+      if (!dumpInput.value && (ws.dumps || []).length === 1) dumpInput.value = ws.dumps[0].relpath;
+      const binInput = document.getElementById("disasmBinaryInput");
+      if (!binInput.value && (ws.binaries || []).length === 1) binInput.value = ws.binaries[0].relpath;
+
+      renderWorkspaceList();
+    }
+
+    async function openWorkspaceBundle(relpath) {
+      try {
+        const res = await apiJson("/api/bundle?path=" + encodeURIComponent(relpath));
+        state.activeBundlePath = res.path;
+        renderWorkspaceList();
+        loadBundle(res.data, res.packet, `Workspace: ${res.path} (${res.schema})`);
+      } catch (err) {
+        showToast("Failed to open bundle: " + err.message, true);
+      }
+    }
+
+    async function runDumpHunt() {
+      const dump = document.getElementById("dumpPathInput").value.trim();
+      const keywords = document.getElementById("dumpKeywordsInput").value.trim();
+      const save = document.getElementById("dumpSaveCheck").checked;
+      if (!dump || !keywords) return showToast("Enter dump path and keywords", true);
+      try {
+        const res = await apiJson("/api/dump/hunt", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dump, keywords, top: 20, save }),
+        });
+        loadBundle(res.data, res.packet, `Dump Hunt: "${keywords}" in ${dump}`);
+        if (res.saved_path) {
+          showToast(`Saved -> ${res.saved_path}`);
+          refreshWorkspace();
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function runDumpContext(targetOverride = null, dumpOverride = null) {
+      const dump = (dumpOverride || document.getElementById("dumpPathInput").value).trim();
+      const target = (targetOverride || document.getElementById("dumpTargetInput").value).trim();
+      const save = document.getElementById("dumpSaveCheck").checked;
+      if (!dump || !target) return showToast("Enter dump path and target", true);
+      document.getElementById("dumpPathInput").value = dump;
+      document.getElementById("dumpTargetInput").value = target;
+      try {
+        const res = await apiJson("/api/dump/context", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dump, target, save }),
+        });
+        loadBundle(res.data, res.packet, `Dump Context: ${target}`);
+        if (res.saved_path) {
+          showToast(`Saved -> ${res.saved_path}`);
+          refreshWorkspace();
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    function readDisasmForm() {
+      return {
+        backend: document.getElementById("disasmBackendSelect").value || "ida",
+        binary: configuredDisasmBinary(),
+        overlay: document.getElementById("disasmOverlayInput").value.trim() || null,
+        domain_pack: document.getElementById("disasmPackInput").value.trim() || null,
+        abi: document.getElementById("disasmAbiSelect").value || null,
+        max_hops: Number(document.getElementById("disasmHopsInput").value || 2),
+        save: document.getElementById("disasmSaveCheck").checked,
+      };
+    }
+
+    async function runDisasmContext(rootOverride = null) {
+      const cfg = readDisasmForm();
+      const root = (rootOverride || document.getElementById("disasmRootInput").value).trim();
+      if (!cfg.binary || !root) return showToast("Enter binary path and root VA/symbol", true);
+      document.getElementById("disasmRootInput").value = root;
+      try {
+        showToast(`Extracting k-hop for ${root}...`);
+        const res = await apiJson("/api/context", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...cfg, root }),
+        });
+        loadBundle(res.data, res.packet, `Live ${cfg.backend.toUpperCase()} k-Hop: ${root}`);
+        await refreshStatus();
+        if (res.saved_path) {
+          showToast(`Saved -> ${res.saved_path}`);
+          refreshWorkspace();
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function runDisasmHunt() {
+      const cfg = readDisasmForm();
+      const keywords = document.getElementById("disasmKeywordsInput").value.trim();
+      if (!cfg.binary || !keywords) return showToast("Enter binary path and keywords", true);
+      try {
+        showToast(`Hunting "${keywords}"...`);
+        const res = await apiJson("/api/hunt", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            backend: cfg.backend,
+            binary: cfg.binary,
+            keywords,
+            overlay: cfg.overlay,
+            domain_pack: cfg.domain_pack,
+            save: cfg.save,
+          }),
+        });
+        loadBundle(res.data, res.packet, `Live ${cfg.backend.toUpperCase()} Hunt: "${keywords}"`);
+        await refreshStatus();
+        if (res.saved_path) refreshWorkspace();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function runDisasmMap() {
+      const cfg = readDisasmForm();
+      if (!cfg.binary) return showToast("Enter binary path", true);
+      try {
+        showToast(`Mapping subsystems in ${cfg.binary}...`);
+        const res = await apiJson("/api/map", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            backend: cfg.backend,
+            binary: cfg.binary,
+            overlay: cfg.overlay,
+            domain_pack: cfg.domain_pack,
+            max_hops: cfg.max_hops,
+            save: cfg.save,
+          }),
+        });
+        loadBundle(res.data, res.packet, `Live ${cfg.backend.toUpperCase()} Map: ${cfg.binary}`);
+        await refreshStatus();
+        if (res.saved_path) refreshWorkspace();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function closeWarmSession() {
+      try {
+        await apiJson("/api/session/close", { method: "POST", body: "{}" });
+        await refreshStatus();
+        showToast("Warm disassembler session closed");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    /* ---------------- Event Wiring ---------------- */
     canvas.addEventListener("mousemove", (e) => {
+      if (state.currentData?.schema !== "six-degrees-ida/v1") return;
       const rect = canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left, my = e.clientY - rect.top;
-      for (const p of layout) {
+      for (const p of state.layout) {
         if (Math.hypot(mx - p.x, my - p.y) <= p.r + 4) {
-          if (selectedId !== p.node.id) inspectNode(p.node);
+          if (state.selectedId !== p.node.id) inspectNode(p.node);
           return;
         }
       }
     });
 
-    document.getElementById("btnLoadDemo").addEventListener("click", () => loadBundle(DEMO_BUNDLE));
+    canvas.addEventListener("click", (e) => {
+      if (state.currentData?.schema !== "six-degrees-ida/v1") return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      for (const p of state.layout) {
+        if (Math.hypot(mx - p.x, my - p.y) <= p.r + 4) {
+          inspectNode(p.node);
+          return;
+        }
+      }
+    });
+
+    document.body.addEventListener("click", (e) => {
+      const targetEl = e.target.closest("[data-action],[data-scroll-dom]");
+      if (!targetEl) return;
+
+      const scrollDom = targetEl.getAttribute("data-scroll-dom");
+      if (scrollDom) {
+        const sec = Array.from(document.querySelectorAll("[data-dom-section]"))
+          .find((el) => el.getAttribute("data-dom-section") === scrollDom);
+        if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+
+      const action = targetEl.getAttribute("data-action");
+      if (action === "open-bundle") {
+        openWorkspaceBundle(targetEl.getAttribute("data-relpath"));
+      } else if (action === "select-dump") {
+        document.getElementById("dumpPathInput").value = targetEl.getAttribute("data-relpath");
+        document.getElementById("tabDumpBtn").click();
+      } else if (action === "select-binary") {
+        document.getElementById("disasmBinaryInput").value = targetEl.getAttribute("data-relpath");
+        document.getElementById("tabDisasmBtn").click();
+      } else if (action === "jump-khop") {
+        runDisasmContext(targetEl.getAttribute("data-va"));
+      } else if (action === "inspect-dump") {
+        runDumpContext(targetEl.getAttribute("data-target"), targetEl.getAttribute("data-source"));
+      } else if (action === "copy-va") {
+        copyText(targetEl.getAttribute("data-va"), "VA copied to clipboard");
+      }
+    });
+
+    document.getElementById("btnToggleSidebar").addEventListener("click", () => {
+      document.getElementById("sidebar").classList.toggle("collapsed");
+      if (state.currentData?.schema === "six-degrees-ida/v1") {
+        state.layout = computeLayout(state.currentData);
+        drawGraph();
+      }
+    });
+
+    document.getElementById("btnCopyPacket").addEventListener("click", () => {
+      const tok = state.currentPacket?.estimated_tokens || 0;
+      copyText(state.currentPacket?.prompt || "", `AI Packet copied (~${tok} tok)`);
+    });
+
+    document.getElementById("btnTogglePacket").addEventListener("click", () => {
+      document.getElementById("packetDrawer").classList.toggle("open");
+    });
+    document.getElementById("btnClosePacket").addEventListener("click", () => {
+      document.getElementById("packetDrawer").classList.remove("open");
+    });
+
+    document.getElementById("btnLoadDemo").addEventListener("click", () => {
+      state.activeBundlePath = null;
+      renderWorkspaceList();
+      loadBundle(DEMO_BUNDLE, null, "Demo bundle: mini_sim.exe (0x140001420)");
+    });
+
     document.getElementById("fileInput").addEventListener("change", (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = () => {
-        try { loadBundle(JSON.parse(reader.result)); }
-        catch (err) { alert("Invalid JSON bundle: " + err.message); }
+      reader.onload = async () => {
+        try {
+          const obj = JSON.parse(reader.result);
+          let pkt = null;
+          if (state.liveMode) {
+            try {
+              pkt = await apiJson("/api/packet", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ bundle: obj }),
+              });
+            } catch (_err) {
+              pkt = null;
+            }
+          }
+          state.activeBundlePath = null;
+          loadBundle(obj, pkt, `Local file: ${file.name}`);
+        } catch (err) {
+          showToast("Invalid JSON bundle: " + err.message, true);
+        }
       };
       reader.readAsText(file);
     });
 
-    window.addEventListener("resize", () => { if (currentBundle) { layout = computeLayout(currentBundle); draw(); } });
-    loadBundle(DEMO_BUNDLE);
+    document.getElementById("tabDumpBtn").addEventListener("click", () => {
+      document.getElementById("tabDumpBtn").classList.add("active");
+      document.getElementById("tabDisasmBtn").classList.remove("active");
+      document.getElementById("tabDumpPanel").style.display = "flex";
+      document.getElementById("tabDisasmPanel").style.display = "none";
+    });
+    document.getElementById("tabDisasmBtn").addEventListener("click", () => {
+      document.getElementById("tabDisasmBtn").classList.add("active");
+      document.getElementById("tabDumpBtn").classList.remove("active");
+      document.getElementById("tabDisasmPanel").style.display = "flex";
+      document.getElementById("tabDumpPanel").style.display = "none";
+    });
+
+    document.getElementById("btnRefreshWorkspace").addEventListener("click", refreshWorkspace);
+    document.getElementById("workspaceFilter").addEventListener("input", renderWorkspaceList);
+    document.getElementById("btnRunDumpHunt").addEventListener("click", runDumpHunt);
+    document.getElementById("btnRunDumpContext").addEventListener("click", () => runDumpContext());
+    document.getElementById("btnRunDisasmContext").addEventListener("click", () => runDisasmContext());
+    document.getElementById("btnRunDisasmHunt").addEventListener("click", runDisasmHunt);
+    document.getElementById("btnRunDisasmMap").addEventListener("click", runDisasmMap);
+    document.getElementById("btnCloseSession").addEventListener("click", closeWarmSession);
+
+    window.addEventListener("resize", () => {
+      if (state.currentData?.schema === "six-degrees-ida/v1") {
+        state.layout = computeLayout(state.currentData);
+        drawGraph();
+      }
+    });
+
+    async function init() {
+      loadBundle(DEMO_BUNDLE, null, "Demo bundle: mini_sim.exe (0x140001420)");
+      if (window.location.protocol === "file:") {
+        document.getElementById("liveOnlyNotice").style.display = "block";
+        return;
+      }
+      try {
+        await refreshStatus();
+        document.getElementById("sidebar").classList.remove("collapsed");
+        await refreshWorkspace();
+        if (state.currentData?.schema === "six-degrees-ida/v1") {
+          state.layout = computeLayout(state.currentData);
+          drawGraph();
+        }
+      } catch (_err) {
+        document.getElementById("liveOnlyNotice").style.display = "block";
+      }
+    }
+
+    init();
   </script>
 </body>
 </html>
