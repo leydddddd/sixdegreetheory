@@ -27,9 +27,13 @@ Run only after narrowing to concrete VAs (or when inspecting a native binary):
 python sixdeg.py context --backend ida --binary <target.i64|dll> --root 0x180100200 --overlay <dump> --packet
 ```
 - Swap `--backend ida` for `--backend ghidra` when using PyGhidra.
-- Batch multiple VAs in **one** command to amortize the ~9s `idalib` startup cost:
+- Batch multiple VAs in **one** command to amortize startup cost:
   ```bash
   python sixdeg.py context --backend ida --binary <target.i64|dll> --root 0x180100200 --root 0x180100300 --overlay <dump> --packet
+  ```
+- **For giant 1–4 GB `.i64` databases**, keep `python sixdeg.py web --port 8765` running in one terminal and pass `--server http://127.0.0.1:8765` to `context`, `hunt`, or `map` for ~0.3s warm queries without paying cold DB boot:
+  ```bash
+  python sixdeg.py context --server http://127.0.0.1:8765 --backend ida --binary <target.i64> --root 0x180100200 --packet
   ```
 
 ### C. You have a stripped binary with NO symbols and NO overlay
