@@ -69,6 +69,12 @@ DOMAIN_PATTERNS: Dict[str, List[str]] = {
         "waitforsingleobject", "waitformultipleobjects", "interlocked",
         "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_create",
     ],
+    "Security / Anti-Cheat / Crypto": [
+        "obscured", "cheat", "cheating", "speedhack", "anticheat", "detector",
+        "tamper", "integrity", "encrypt", "decrypt", "cipher", "aes", "sha256",
+        "sha1", "md5", "hmac", "rsa", "checksum", "signature", "verify",
+        "crypt", "bcrypt", "openssl", "auth", "token",
+    ],
 }
 
 # Domain-level relative weights (low-level plumbing like Concurrency/Sync
@@ -86,7 +92,77 @@ DOMAIN_SHORT_PREFIX: Dict[str, str] = {
     "Gameplay / Entity State": "game",
     "Engine / Runtime / Bridge": "eng",
     "Concurrency / Sync": "sync",
+    "Security / Anti-Cheat / Crypto": "sec",
 }
+
+_BASE_DOMAIN_PATTERNS: Dict[str, List[str]] = {k: list(v) for k, v in DOMAIN_PATTERNS.items()}
+_BASE_DOMAIN_WEIGHTS: Dict[str, float] = dict(DOMAIN_WEIGHTS)
+_BASE_DOMAIN_SHORT_PREFIX: Dict[str, str] = dict(DOMAIN_SHORT_PREFIX)
+
+RELATION_WEIGHTS: Dict[str, float] = {
+    "root": 1.0,
+    "callee": 1.0,
+    "lateral": 0.45,
+    "caller": 0.35,
+}
+
+
+def load_domain_pack(source: str | Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Extend DOMAIN_PATTERNS / DOMAIN_WEIGHTS / DOMAIN_SHORT_PREFIX from a JSON file
+    or dict without editing core code.
+    Accepts either:
+      {"Domain Name": ["kw1", "kw2"]}
+    or:
+      {"Domain Name": {"keywords": ["kw1"], "short_prefix": "dom", "weight": 1.0}}
+    """
+    if isinstance(source, str):
+        with open(source, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    elif isinstance(source, dict):
+        data = source
+    else:
+        raise TypeError("source must be a JSON file path or dict")
+
+    if not isinstance(data, dict):
+        raise ValueError("Domain pack JSON must be an object mapping domain names to specs")
+
+    loaded: List[str] = []
+    for dom, spec in data.items():
+        if isinstance(spec, list):
+            kws = [str(k).strip().lower() for k in spec if str(k).strip()]
+            prefix = None
+            weight = None
+        elif isinstance(spec, dict):
+            kws = [str(k).strip().lower() for k in spec.get("keywords", []) if str(k).strip()]
+            prefix = spec.get("short_prefix")
+            weight = spec.get("weight")
+        else:
+            continue
+        if not kws:
+            continue
+        existing = DOMAIN_PATTERNS.get(dom, [])
+        merged = list(dict.fromkeys(existing + kws))
+        DOMAIN_PATTERNS[dom] = merged
+        if prefix:
+            DOMAIN_SHORT_PREFIX[dom] = re.sub(r"[^a-z0-9]+", "", str(prefix).lower())[:8] or "dom"
+        elif dom not in DOMAIN_SHORT_PREFIX:
+            DOMAIN_SHORT_PREFIX[dom] = re.sub(r"[^a-z0-9]+", "", dom.lower())[:4] or "dom"
+        if weight is not None:
+            DOMAIN_WEIGHTS[dom] = float(weight)
+        loaded.append(dom)
+
+    return {"domains_loaded": loaded, "total_domains": len(DOMAIN_PATTERNS)}
+
+
+def reset_domain_packs() -> None:
+    """Restore built-in domain patterns, weights, and short prefixes."""
+    DOMAIN_PATTERNS.clear()
+    DOMAIN_PATTERNS.update({k: list(v) for k, v in _BASE_DOMAIN_PATTERNS.items()})
+    DOMAIN_WEIGHTS.clear()
+    DOMAIN_WEIGHTS.update(_BASE_DOMAIN_WEIGHTS)
+    DOMAIN_SHORT_PREFIX.clear()
+    DOMAIN_SHORT_PREFIX.update(_BASE_DOMAIN_SHORT_PREFIX)
 
 # Universal OS plumbing APIs that should not false-match domain keywords
 # (e.g. TlsSetValue != SSL/TLS networking, GetLastError != UI error text).
@@ -158,6 +234,86 @@ def is_crt_boilerplate(name: str) -> bool:
     if low in CRT_EXACT:
         return True
     return any(low.startswith(p) for p in CRT_PREFIXES)
+
+
+RUNTIME_PLUMBING_PREFIXES = (
+    "il2cpp_", "baselib_", "gc_", "mono_gc_", "boehm_",
+    "unity_malloc", "unity_free", "operator new", "operator delete",
+)
+
+
+def is_runtime_plumbing(name: str) -> bool:
+    """Return True for high-fan-in runtime/VM plumbing (e.g. il2cpp_runtime_class_init_0, Baselib_SystemFutex_*)."""
+    if not name:
+        return False
+    if is_crt_boilerplate(name):
+        return True
+    low = name.lower().lstrip("?@_")
+    return any(low.startswith(p) for p in RUNTIME_PLUMBING_PREFIXES)
+
+
+def _rank_and_trim_facts(
+    imports: List[str],
+    import_xrefs: Dict[str, int],
+    strings: List[str],
+    globals_touched: List[str] | Set[str],
+    offsets: List[str] | Set[str],
+    max_imports: int = 12,
+    max_strings: int = 10,
+    max_globals: int = 12,
+    max_offsets: int = 12,
+) -> Dict[str, Any]:
+    """
+    Rank imports, strings, globals, and struct offsets by signal strength before
+    trimming so alphabetical 'A...' boilerplate never evicts 'Z...' landmarks.
+    """
+    uniq_imports = list(set(imports))
+    uniq_imports.sort(
+        key=lambda imp: (
+            -int(bool(score_landmark_text(imp, is_api=True))),
+            -idf_damping(import_xrefs.get(imp, 1)),
+            import_xrefs.get(imp, 1),
+            imp,
+        )
+    )
+    top_imports = uniq_imports[:max_imports]
+
+    uniq_strings = list(set(strings))
+    uniq_strings.sort(
+        key=lambda s: (
+            -int(bool(score_landmark_text(s, is_api=False))),
+            -min(len(s), 64),
+            s,
+        )
+    )
+    top_strings = uniq_strings[:max_strings]
+
+    def _global_rank(g: str) -> Tuple[int, int, str]:
+        label = g.split(" (0x", 1)[0]
+        is_anon = label.startswith(("qword_", "dword_", "unk_", "off_", "byte_", "word_", "xmmword_", "stru_"))
+        has_domain = bool(score_landmark_text(label, is_api=False)) or any(
+            tok in label.lower() for tok in ("typeinfo", "instance", "manager", "singleton")
+        )
+        return (int(is_anon), -int(has_domain), g)
+
+    top_globals = sorted(set(globals_touched), key=_global_rank)[:max_globals]
+
+    def _offset_rank(off: str) -> Tuple[int, int, str]:
+        val = parse_offset_value(off)
+        if val is None:
+            return (2, 0, off)
+        is_header = 1 if val <= 0x18 else 0
+        return (is_header, val, off)
+
+    top_offsets = sorted(set(offsets), key=_offset_rank)[:max_offsets]
+
+    return {
+        "imports": top_imports,
+        "import_xrefs": {k: import_xrefs[k] for k in top_imports if k in import_xrefs},
+        "strings": top_strings,
+        "globals": top_globals,
+        "offsets": top_offsets,
+    }
 
 
 def tokenize_landmark(text: str) -> Set[str]:
@@ -285,32 +441,49 @@ def compute_probabilistic_roles(
 ) -> List[Dict[str, Any]]:
     """
     Propagate landmark evidence across the k-hop neighborhood with exponential
-    hop decay (weight = hop_decay ** hop) and IDF ubiquity damping, then
-    normalize into probabilities.
+    hop decay (weight = hop_decay ** hop), directional caller/callee weighting,
+    IDF ubiquity damping, and family deduplication, then normalize into probabilities.
     """
     raw_scores: Dict[str, float] = defaultdict(float)
-    evidence: Dict[str, List[str]] = defaultdict(list)
+    evidence_scored: Dict[str, List[Tuple[float, str]]] = defaultdict(list)
+    seen_sym_family: Dict[Tuple[str, str], int] = defaultdict(int)
+    seen_str_family: Dict[Tuple[str, str], int] = defaultdict(int)
 
     for node_id, info in nodes.items():
         hop = info.get("hop", 0)
-        weight = hop_decay ** hop
+        relation = info.get("relation")
+        rel_w = RELATION_WEIGHTS.get(relation, 1.0) if relation else 1.0
+        weight = (hop_decay ** hop) * rel_w
         import_xrefs: Dict[str, int] = info.get("import_xrefs", {})
+        caller_cnt = int(info.get("caller_count", 0))
 
-        # Score function name if non-generic (not sub_ / FUN_)
+        # Score function name if non-generic (skip runtime plumbing hubs at hop > 0)
         name = info.get("name", "")
         if name and not name.startswith(("sub_", "FUN_", "loc_")):
-            for dom, val in score_landmark_text(name, is_api=False).items():
-                dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
-                raw_scores[dom] += val * weight * 1.4 * dom_w
-                evidence[dom].append(f"sym:{name} (hop {hop})")
+            if not (hop > 0 and is_runtime_plumbing(name)):
+                sym_damp = idf_damping(caller_cnt) if (hop > 0 and caller_cnt > 2) else 1.0
+                sym_key = name.lower().strip()
+                for dom, val in score_landmark_text(name, is_api=False).items():
+                    dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
+                    fam_cnt = seen_sym_family[(dom, sym_key)]
+                    seen_sym_family[(dom, sym_key)] = fam_cnt + 1
+                    fam_damp = 1.0 / (1.0 + fam_cnt)
+                    contrib = val * weight * 1.4 * dom_w * sym_damp * fam_damp
+                    raw_scores[dom] += contrib
+                    evidence_scored[dom].append((contrib, f"sym:{name} (hop {hop})"))
 
-        # Score strings referenced by this node
+        # Score strings referenced by this node (with diminishing returns for duplicates)
         for s in info.get("strings", []):
+            s_key = s.lower().strip()
             for dom, val in score_landmark_text(s, is_api=False).items():
                 dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
-                raw_scores[dom] += val * weight * 1.6 * dom_w
+                fam_cnt = seen_str_family[(dom, s_key)]
+                seen_str_family[(dom, s_key)] = fam_cnt + 1
+                fam_damp = 1.0 / (1.0 + fam_cnt)
+                contrib = val * weight * 1.6 * dom_w * fam_damp
+                raw_scores[dom] += contrib
                 short = s if len(s) <= 28 else s[:25] + "..."
-                evidence[dom].append(f'str:"{short}" (hop {hop})')
+                evidence_scored[dom].append((contrib, f'str:"{short}" (hop {hop})'))
 
         # Score imported APIs called by this node (with IDF ubiquity damping)
         for imp in info.get("imports", []):
@@ -318,9 +491,10 @@ def compute_probabilistic_roles(
                 dom_w = DOMAIN_WEIGHTS.get(dom, 1.0)
                 xref_cnt = import_xrefs.get(imp, 1)
                 damp = idf_damping(xref_cnt)
-                raw_scores[dom] += val * weight * 1.8 * dom_w * damp
+                contrib = val * weight * 1.8 * dom_w * damp
+                raw_scores[dom] += contrib
                 xref_note = f", {xref_cnt}x" if xref_cnt > 2 else ""
-                evidence[dom].append(f"api:{imp} (hop {hop}{xref_note})")
+                evidence_scored[dom].append((contrib, f"api:{imp} (hop {hop}{xref_note})"))
 
     total = sum(raw_scores.values())
     if total <= 0:
@@ -328,11 +502,20 @@ def compute_probabilistic_roles(
 
     ranked = []
     for dom, sc in sorted(raw_scores.items(), key=lambda kv: kv[1], reverse=True):
+        top_ev: List[str] = []
+        seen_ev: Set[str] = set()
+        for _c, label in sorted(evidence_scored[dom], key=lambda item: (-item[0], item[1])):
+            if label in seen_ev:
+                continue
+            seen_ev.add(label)
+            top_ev.append(label)
+            if len(top_ev) >= 5:
+                break
         ranked.append({
             "domain": dom,
             "probability": round(sc / total, 4),
             "raw_score": round(sc, 3),
-            "evidence": evidence[dom][:5],
+            "evidence": top_ev,
         })
     return ranked
 
@@ -348,6 +531,60 @@ def classify_confidence(total_raw_score: float) -> str:
     return "high"
 
 
+def demangle_symbol_label(name: str) -> str:
+    """
+    Produce a concise, readable C++ symbol label (e.g. 'BattleUnit::ApplyDamage')
+    from MSVC ('?...') or Itanium ('_ZN...E') mangled names. Uses IDA's native
+    demangler when running inside IDA, with a lightweight pure-Python fallback.
+    """
+    if not name:
+        return name
+    s = name.strip()
+    if not s.startswith(("?", "_Z")):
+        return s
+
+    if IN_IDA:
+        try:
+            flags = getattr(ida_name, "MNG_SHORT_FORM", 0)
+            demangled = ida_name.demangle_name(s, flags)
+            if demangled:
+                # Trim parameter list / return type noise for compact labels
+                head = demangled.split("(", 1)[0].strip()
+                parts = head.split()
+                if parts:
+                    return parts[-1][:120]
+        except Exception:
+            pass
+
+    # Pure-Python MSVC fallback: ?Method@Class@Namespace@@... -> Namespace::Class::Method
+    if s.startswith("?") and "@@" in s:
+        body = s[1:].split("@@", 1)[0]
+        parts = [p for p in body.split("@") if p and not p.startswith("?")]
+        if parts:
+            return "::".join(reversed(parts))[:120]
+
+    # Pure-Python Itanium fallback: _ZN10BattleUnit11ApplyDamageEf -> BattleUnit::ApplyDamage
+    if s.startswith("_ZN"):
+        idx = 3
+        n = len(s)
+        parts = []
+        while idx < n and s[idx] != "E":
+            if not s[idx].isdigit():
+                break
+            num_start = idx
+            while idx < n and s[idx].isdigit():
+                idx += 1
+            length = int(s[num_start:idx])
+            if length <= 0 or idx + length > n:
+                break
+            parts.append(s[idx:idx + length])
+            idx += length
+        if parts:
+            return "::".join(parts)[:120]
+
+    return s
+
+
 def _clean_anchor_label(evidence_item: str) -> str:
     """Extract a short, IDA-safe identifier from a landmark evidence string."""
     if not evidence_item:
@@ -355,11 +592,10 @@ def _clean_anchor_label(evidence_item: str) -> str:
     # Strip leading kind tag ('api:', 'sym:', 'str:') and trailing '(hop ...)'
     s = re.sub(r"^(?:api|sym|str):", "", evidence_item.strip())
     s = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip().strip('"').strip("'")
-    # Strip MSVC mangling prefix/suffix (?FuncName@Namespace@@...) and ELF symbol versions (connect@@LIBC)
-    if s.startswith("?"):
-        s = s[1:].split("@@")[0].split("@")[0]
-    elif "@@" in s:
+    # Strip ELF symbol versions (connect@@LIBC) before demangling
+    if "@@" in s and not s.startswith("?"):
         s = s.split("@@")[0]
+    s = demangle_symbol_label(s)
     # Keep safe identifier characters, max 24 chars
     s = re.sub(r"[^A-Za-z0-9_]+", "_", s).strip("_")
     return (s[:24] or "logic")
@@ -371,6 +607,7 @@ def evaluate_local_suggestion(
     top_roles: List[Dict[str, Any]],
     confidence: str,
     shared_offsets: List[Dict[str, Any]] | None = None,
+    node_count: int = 0,
 ) -> Dict[str, Any]:
     """
     Stage 3.1 (Local-First, $0):
@@ -390,7 +627,16 @@ def evaluate_local_suggestion(
         if (top_prob - second_prob) < 0.20 and confidence not in ("none", "low"):
             ai_reasons.append("ambiguous_domain_split")
     if shared_offsets:
-        multi_fn_offsets = [o for o in shared_offsets if len(o.get("touched_by", [])) >= 2]
+        # On large graphs (e.g. 64-bit C++/IL2CPP), 0x0..0x18 alias almost every object header;
+        # require non-header shared offsets (> 0x18) before escalating solely for struct layout.
+        if node_count > 10:
+            multi_fn_offsets = [
+                o for o in shared_offsets
+                if len(o.get("touched_by", [])) >= 2
+                and not o.get("header_like", (parse_offset_value(str(o.get("offset", ""))) or 0) <= 0x18)
+            ]
+        else:
+            multi_fn_offsets = [o for o in shared_offsets if len(o.get("touched_by", [])) >= 2]
         if len(multi_fn_offsets) >= 3:
             ai_reasons.append("rich_shared_struct_offsets")
 
@@ -436,9 +682,19 @@ def build_context_bundle(
         for off in info.get("offsets", []):
             all_offsets[off].append(f"{info.get('name', nid)} (hop {info.get('hop', 0)})")
 
+    def _shared_offset_sort_key(kv: Tuple[str, List[str]]) -> Tuple[int, int, int, str]:
+        off, fn_list = kv
+        val = parse_offset_value(off)
+        is_hdr = 1 if (val is not None and val <= 0x18 and len(nodes) > 10) else 0
+        return (is_hdr, -len(fn_list), val if val is not None else 0, off)
+
     shared_offsets = [
-        {"offset": off, "touched_by": fn_list[:6]}
-        for off, fn_list in sorted(all_offsets.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]
+        {
+            "offset": off,
+            "header_like": (parse_offset_value(off) or 0) <= 0x18,
+            "touched_by": fn_list[:6],
+        }
+        for off, fn_list in sorted(all_offsets.items(), key=_shared_offset_sort_key)[:12]
     ]
     all_globals: Dict[str, List[str]] = defaultdict(list)
     for nid, info in nodes.items():
@@ -457,6 +713,7 @@ def build_context_bundle(
         top_roles=roles[:4],
         confidence=confidence,
         shared_offsets=shared_offsets,
+        node_count=len(nodes),
     )
 
     eff_hops = effective_hops if effective_hops is not None else max_hops
@@ -498,25 +755,73 @@ def build_ai_prompt_pack(
     root_id = bundle.get("root", "")
     root_node = next((n for n in nodes if n.get("id") == root_id), nodes[0] if nodes else {})
 
+    node_count = int(summary.get("node_count", len(nodes)))
     roles_lines = [
         f"- {r['domain']}: {r['probability']*100:.1f}% ({', '.join(r.get('evidence', [])[:3])})"
         for r in summary.get("top_roles", [])[:3]
     ]
     offset_lines = [
-        f"- +{o['offset']} (touched by {len(o.get('touched_by', []))} fns: {', '.join(o.get('touched_by', [])[:3])})"
+        f"- +{o['offset']}{' [hdr?]' if (node_count > 10 and o.get('header_like')) else ''} "
+        f"(touched by {len(o.get('touched_by', []))} fns: {', '.join(o.get('touched_by', [])[:3])})"
         for o in summary.get("shared_offsets", [])[:6]
     ]
-    hop1_lines = []
+    global_lines = [
+        f"- {g['global']} (touched by {len(g.get('touched_by', []))} fns: {', '.join(g.get('touched_by', [])[:3])})"
+        for g in summary.get("shared_globals", [])[:6]
+    ]
+
+    # Rank hop-1 neighbors by informativeness instead of arbitrary dict order
+    hop1_candidates: List[Tuple[float, str]] = []
     for n in nodes:
-        if n.get("hop") == 1 and (n.get("strings") or n.get("imports")):
-            parts = []
-            if n.get("imports"):
-                parts.append("apis=" + ",".join(n["imports"][:5]))
-            if n.get("strings"):
-                parts.append("strs=" + " | ".join(f'"{s[:40]}"' for s in n["strings"][:3]))
-            hop1_lines.append(f"- {n.get('name')} ({n.get('id')}): {'; '.join(parts)}")
-        if len(hop1_lines) >= 6:
-            break
+        if n.get("hop") != 1:
+            continue
+        nm = n.get("name", "")
+        rel = n.get("relation", "")
+        is_hub = bool(n.get("is_hub", False))
+        caller_cnt = int(n.get("caller_count", 0))
+        icf_aliases = int(n.get("icf_aliases", 0))
+        imps = n.get("imports", []) or []
+        strs = n.get("strings", []) or []
+        globs = n.get("globals", []) or []
+        has_named_sym = bool(nm and not nm.startswith(("sub_", "FUN_", "loc_")))
+
+        if not (imps or strs or globs or is_hub or has_named_sym):
+            continue
+
+        score = 0.0
+        if rel == "callee":
+            score += 5.0
+        elif rel == "caller":
+            score += 1.0
+        score += sum(3.0 if score_landmark_text(i, is_api=True) else 0.5 for i in imps[:5])
+        score += sum(3.0 if score_landmark_text(s) else 1.5 for s in strs[:3])
+        score += min(len(globs), 3) * 1.5
+        if has_named_sym and not is_runtime_plumbing(nm):
+            score += 2.5
+        if is_hub:
+            score += -4.0 if is_runtime_plumbing(nm) else 3.5
+
+        tags: List[str] = []
+        if rel:
+            tags.append(rel)
+        if is_hub:
+            tags.append(f"HUB:{caller_cnt}+ callers" if caller_cnt else "HUB")
+        if icf_aliases > 0:
+            tags.append(f"ICF:+{icf_aliases}")
+        tag_str = f" [{' | '.join(tags)}]" if tags else ""
+
+        parts: List[str] = []
+        if imps:
+            parts.append("apis=" + ",".join(imps[:5]))
+        if strs:
+            parts.append("strs=" + " | ".join(f'"{s[:40]}"' for s in strs[:3]))
+        if globs:
+            parts.append("globals=" + ",".join(g.split(" (0x", 1)[0] for g in globs[:2]))
+        detail = f": {'; '.join(parts)}" if parts else ""
+        hop1_candidates.append((score, f"- {nm} ({n.get('id')}){tag_str}{detail}"))
+
+    hop1_candidates.sort(key=lambda item: (-item[0], item[1]))
+    hop1_lines = [line for _sc, line in hop1_candidates[:6]]
 
     pseudo = (root_node.get("pseudocode") or "// Pseudocode unavailable").strip()
     if len(pseudo) > max_pseudocode_chars:
@@ -531,6 +836,14 @@ def build_ai_prompt_pack(
         "",
         "Shared Struct Offsets:",
         *(offset_lines or ["- None"]),
+    ]
+    if global_lines:
+        prompt_parts.extend([
+            "",
+            "Shared Globals:",
+            *global_lines,
+        ])
+    prompt_parts.extend([
         "",
         "Informative Hop-1 Neighbors:",
         *(hop1_lines or ["- None"]),
@@ -541,7 +854,7 @@ def build_ai_prompt_pack(
         "```",
         "",
         'Respond ONLY with compact JSON: {"suggested_name": "snake_or_camel_name", "summary_comment": "1-sentence role", "struct_fields": {"0xOFF": "field_name"}}',
-    ]
+    ])
     prompt_text = "\n".join(prompt_parts)
     est_tokens = max(1, len(prompt_text) // 4)
 
@@ -593,40 +906,91 @@ def clear_symbol_overlay() -> None:
     _OVERLAY_STATE["strings"] = {}
 
 
-def _load_csharp_stub_overlay(path: str, image_base: int = 0) -> Dict[int, Dict[str, str]]:
+def _record_overlay_symbol(
+    symbols: Dict[int, Dict[str, Any]],
+    ea: int,
+    name: str,
+    group: str,
+    kind: str,
+) -> None:
+    """Insert an overlay symbol or record a COMDAT/ICF-folded alias on an existing VA."""
+    clean_name = name[:120]
+    if ea not in symbols:
+        symbols[ea] = {
+            "name": clean_name,
+            "group": group,
+            "kind": kind,
+            "aliases": 0,
+            "alias_names": [],
+        }
+        return
+    rec = symbols[ea]
+    if clean_name != rec["name"] and clean_name not in rec["alias_names"]:
+        rec["aliases"] = int(rec.get("aliases", 0)) + 1
+        if len(rec["alias_names"]) < 4:
+            rec["alias_names"].append(clean_name)
+
+
+def _strip_csharp_strings_and_comments(line: str) -> str:
+    """Remove // comments and string/char literals so braces inside them don't shift depth."""
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    in_quote: str | None = None
+    while i < n:
+        ch = line[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch in ('"', "'"):
+            in_quote = ch
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _load_csharp_stub_overlay(path: str, image_base: int = 0) -> Dict[int, Dict[str, Any]]:
     """
     Fast single-pass streaming parser for Il2CppInspector (`il2cpp.cs`) and
-    Il2CppDumper (`dump.cs`) C# stub files. Extracts method virtual addresses
-    (e.g. `// 0x00000001870A97E0-0x...` or `// RVA: 0x... VA: 0x...`) without
-    requiring a huge JSON load.
+    Il2CppDumper (`dump.cs`) C# stub files. Tracks brace-scoped nested classes so
+    compiler state machines don't bleed into enclosing classes, and records
+    COMDAT/ICF-folded alias counts on shared virtual addresses.
     """
-    symbols: Dict[int, Dict[str, str]] = {}
-    cur_ns = ""
-    cur_type = ""
+    symbols: Dict[int, Dict[str, Any]] = {}
+    comment_ns = ""
+    ns_stack: List[Tuple[str, int]] = []
+    pending_ns: str | None = None
+    type_stack: List[Tuple[str, int]] = []
+    pending_type: str | None = None
+    brace_depth = 0
     pending_rva_va: int | None = None
 
-    ns_re = re.compile(r"^\s*(?://\s*Namespace:\s*|namespace\s+)([A-Za-z0-9_.]+)")
-    type_re = re.compile(r"\b(?:class|struct|interface|enum)\s+([A-Za-z0-9_`<>,.]+)")
+    ns_comment_re = re.compile(r"^\s*//\s*Namespace:\s*([A-Za-z0-9_.]+)")
+    ns_block_re = re.compile(r"^\s*namespace\s+([A-Za-z0-9_.]+)")
+    type_decl_re = re.compile(
+        r"^\s*(?:(?:public|private|protected|internal|static|sealed|abstract|partial|"
+        r"readonly|ref|unsafe|new|extern)\s+)*"
+        r"(?:class|struct|interface|enum)\s+([A-Za-z0-9_`<>,.]+)"
+    )
     va_inline_re = re.compile(r"//\s*(0x[0-9a-fA-F]+)(?:-0x[0-9a-fA-F]+)?")
     va_comment_re = re.compile(r"//\s*RVA:\s*(0x[0-9a-fA-F]+).*?VA:\s*(0x[0-9a-fA-F]+)")
     method_name_re = re.compile(r"([A-Za-z0-9_.<>~`]+)\s*\(")
 
     with open(path, "r", encoding="utf-8", errors="ignore") as fh:
         for line in fh:
-            if "Namespace:" in line or line.lstrip().startswith("namespace "):
-                m_ns = ns_re.search(line)
+            if "Namespace:" in line:
+                m_ns = ns_comment_re.search(line)
                 if m_ns:
-                    cur_ns = m_ns.group(1).strip()
-                continue
-
-            if "TypeDefIndex:" in line or (
-                any(k in line for k in (" class ", " struct ", " interface "))
-                and not line.lstrip().startswith("//")
-                and "(" not in line
-            ):
-                m_t = type_re.search(line)
-                if m_t:
-                    cur_type = m_t.group(1).strip()
+                    comment_ns = m_ns.group(1).strip()
                 continue
 
             # Il2CppDumper dump.cs style: comment line precedes method signature
@@ -638,28 +1002,55 @@ def _load_csharp_stub_overlay(path: str, image_base: int = 0) -> Dict[int, Dict[
                     pending_rva_va = va if va else ((rva + image_base) if rva else None)
                 continue
 
+            clean = _strip_csharp_strings_and_comments(line)
+
+            m_nsb = ns_block_re.match(clean)
+            if m_nsb:
+                pending_ns = m_nsb.group(1).strip()
+
+            m_t = type_decl_re.match(clean)
+            if m_t:
+                pending_type = m_t.group(1).strip()
+
+            # Walk braces on this line to push pending scopes and pop closed ones.
+            # Track the active type visible for any method defined on this same line.
+            active_type_for_line = type_stack[-1][0] if type_stack else (pending_type or "")
+            for ch in clean:
+                if ch == "{":
+                    brace_depth += 1
+                    if pending_ns is not None:
+                        ns_stack.append((pending_ns, brace_depth))
+                        pending_ns = None
+                    if pending_type is not None:
+                        type_stack.append((pending_type, brace_depth))
+                        active_type_for_line = pending_type
+                        pending_type = None
+                elif ch == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                    while type_stack and brace_depth < type_stack[-1][1]:
+                        type_stack.pop()
+                    while ns_stack and brace_depth < ns_stack[-1][1]:
+                        ns_stack.pop()
+
             ea = None
             if pending_rva_va is not None:
                 ea = pending_rva_va
                 pending_rva_va = None
-            elif "// 0x" in line and "(" in line:
+            elif "// 0x" in line and "(" in clean:
                 m_in = va_inline_re.search(line)
                 if m_in:
                     ea = _parse_ea_any(m_in.group(1))
                     if ea and image_base and ea < image_base:
                         ea += image_base
 
-            if ea and ea not in symbols:
-                code_part = line.split("//")[0]
-                m_fn = method_name_re.search(code_part)
+            if ea:
+                m_fn = method_name_re.search(clean)
                 if m_fn:
                     mname = m_fn.group(1).strip()
+                    cur_type = active_type_for_line
+                    cur_ns = ns_stack[-1][0] if ns_stack else comment_ns
                     label = f"{cur_type}.{mname}" if cur_type else mname
-                    symbols[ea] = {
-                        "name": label[:120],
-                        "group": cur_ns or cur_type,
-                        "kind": "method",
-                    }
+                    _record_overlay_symbol(symbols, ea, label, cur_ns or cur_type, "method")
     return symbols
 
 
@@ -709,8 +1100,8 @@ def load_symbol_overlay(path: str, image_base: int = 0) -> Dict[str, Any]:
                 short_cls = group.split("/")[-1] if group else ""
                 method_part = dn_sig.split("(")[0].strip().split()[-1] if dn_sig else ""
                 label = f"{short_cls}.{method_part}" if (short_cls and method_part and short_cls not in method_part) else (method_part or dn_sig)
-                if label and ea not in symbols:
-                    symbols[ea] = {"name": label[:120], "group": group, "kind": "method"}
+                if label:
+                    _record_overlay_symbol(symbols, ea, label, group, "method")
 
         for item in amap.get("typeInfoPointers", []) or []:
             ea = _parse_ea_any(item.get("virtualAddress"))
@@ -731,7 +1122,7 @@ def load_symbol_overlay(path: str, image_base: int = 0) -> Dict[str, Any]:
             ea = _parse_ea_any(item.get("Address"))
             name = item.get("Name") or ""
             if ea and name:
-                symbols[ea + image_base] = {"name": name[:120], "group": "", "kind": "method"}
+                _record_overlay_symbol(symbols, ea + image_base, name, "", "method")
         for item in data.get("ScriptMetadata", []) or []:
             ea = _parse_ea_any(item.get("Address"))
             name = item.get("Name") or ""
@@ -773,6 +1164,16 @@ def load_symbol_overlay(path: str, image_base: int = 0) -> Dict[str, Any]:
 def _overlay_name(ea: int) -> str | None:
     rec = _OVERLAY_STATE["symbols"].get(ea)
     return rec["name"] if rec else None
+
+
+def _overlay_alias_count(ea: int) -> int:
+    rec = _OVERLAY_STATE["symbols"].get(ea)
+    return int(rec.get("aliases", 0)) if rec else 0
+
+
+def _overlay_alias_names(ea: int) -> List[str]:
+    rec = _OVERLAY_STATE["symbols"].get(ea)
+    return list(rec.get("alias_names", [])) if rec else []
 
 
 def _overlay_string(ea: int) -> str | None:
@@ -908,13 +1309,14 @@ def _ida_is_data_global(ea: int) -> bool:
 
 
 def _ida_display_name(ea: int) -> str:
-    """Return IDA's symbol name, falling back to the loaded overlay if IDA only has sub_/unk_."""
+    """Return IDA's demangled symbol name, falling back to the loaded overlay if IDA only has sub_/unk_."""
     ida_nm = ida_name.get_ea_name(ea) or f"sub_{ea:X}"
     if ida_nm.startswith(("sub_", "FUN_", "loc_", "unk_", "qword_", "dword_", "off_", "byte_")):
         ov = _overlay_name(ea)
         if ov:
             return ov
-    return ida_nm
+        return ida_nm
+    return demangle_symbol_label(ida_nm)
 
 
 def _ida_extract_function_facts(
@@ -998,83 +1400,125 @@ def _ida_extract_function_facts(
         except Exception:
             pseudocode = None
 
-    top_imports = sorted(set(imports))[:12]
+    trimmed = _rank_and_trim_facts(
+        imports=imports,
+        import_xrefs=import_xrefs,
+        strings=strings,
+        globals_touched=globals_touched,
+        offsets=offsets,
+    )
     return {
         "id": f"0x{func_ea:X}",
         "ea": func_ea,
         "name": name,
-        "strings": sorted(set(strings))[:10],
-        "imports": top_imports,
-        "import_xrefs": {k: import_xrefs[k] for k in top_imports if k in import_xrefs},
-        "offsets": sorted(offsets)[:12],
-        "globals": sorted(globals_touched)[:12],
+        "strings": trimmed["strings"],
+        "imports": trimmed["imports"],
+        "import_xrefs": trimmed["import_xrefs"],
+        "offsets": trimmed["offsets"],
+        "globals": trimmed["globals"],
         "callers": sorted(callers),
         "callees": sorted(callees),
+        "caller_count": len(callers),
+        "icf_aliases": _overlay_alias_count(func_ea),
         "pseudocode": pseudocode,
     }
 
 
-def extract_khop_from_ida(
+def _extract_khop_graph(
     root_ea: int,
+    get_facts_fn,
+    get_name_fn,
+    binary_name: str = "binary",
     max_hops: int = 2,
     max_nodes: int = 35,
     max_hub_callers: int = 60,
     skip_crt: bool = True,
     adaptive_max_hops: int = 3,
+    max_icf_aliases: int = 3,
 ) -> Dict[str, Any]:
     """
-    BFS up to max_hops around root_ea inside IDA Pro.
-    If no domain landmarks are found within max_hops and the node budget has room,
-    adaptively expands up to adaptive_max_hops to reach the nearest landmark.
+    Disassembler-agnostic k-hop BFS with hub boundary-stopping and relation tracking.
+    High-fan-in hubs, runtime plumbing, and COMDAT/ICF-folded stubs remain visible
+    at hop 1+ as terminal leaves (is_hub=True), but BFS does not expand through
+    their callers or internal callees into hops 2-3.
     """
-    func = ida_funcs.get_func(root_ea)
-    if not func:
-        raise ValueError(f"No function found at cursor 0x{root_ea:X}")
-
-    start_ea = func.start_ea
     visited: Dict[int, Dict[str, Any]] = {}
     edges: List[Dict[str, Any]] = []
     seen_edges: Set[Tuple[int, int, str]] = set()
-    queue: deque[Tuple[int, int]] = deque([(start_ea, 0)])
-    frontier: List[Tuple[int, int]] = []
+    queue: deque[Tuple[int, int, str]] = deque([(root_ea, 0, "root")])
+    frontier: List[Tuple[int, int, str]] = []
+
+    def _next_relation(cur_rel: str, step_dir: str) -> str:
+        if cur_rel == "root":
+            return step_dir
+        if cur_rel == step_dir:
+            return step_dir
+        return "lateral"
 
     def _run_bfs(limit_hops: int) -> None:
         while queue and len(visited) < max_nodes:
-            cur_ea, hop = queue.popleft()
+            cur_ea, hop, relation = queue.popleft()
             if cur_ea in visited:
                 continue
 
-            cur_name = ida_name.get_ea_name(cur_ea) or f"sub_{cur_ea:X}"
+            cur_name = get_name_fn(cur_ea) or f"sub_{cur_ea:X}"
             if hop > 0 and skip_crt and is_crt_boilerplate(cur_name):
                 continue
 
-            facts = _ida_extract_function_facts(cur_ea, include_pseudocode=(hop == 0))
+            facts = get_facts_fn(cur_ea, hop == 0)
+            caller_count = int(facts.get("caller_count", len(facts.get("callers", []))))
+            icf_aliases = int(facts.get("icf_aliases", 0))
+            is_hub = bool(
+                hop > 0
+                and (
+                    caller_count > max_hub_callers
+                    or is_runtime_plumbing(facts.get("name", cur_name))
+                    or icf_aliases >= max_icf_aliases
+                )
+            )
+
             facts["hop"] = hop
+            facts["relation"] = relation
+            facts["is_hub"] = is_hub
+            facts["caller_count"] = caller_count
+            facts["icf_aliases"] = icf_aliases
             visited[cur_ea] = facts
+
+            # Terminal hub boundary: keep this node visible, but do not expand through it
+            if is_hub:
+                continue
 
             target_list = queue if hop < limit_hops else frontier
             if hop < max(limit_hops, adaptive_max_hops):
-                for c_ea in facts["callees"]:
-                    c_name = ida_name.get_ea_name(c_ea) or f"sub_{c_ea:X}"
+                # Prioritize non-runtime-plumbing neighbors so hubs don't starve game logic
+                ordered_callees = sorted(
+                    facts.get("callees", []),
+                    key=lambda ea: (1 if is_runtime_plumbing(get_name_fn(ea) or "") else 0, ea),
+                )
+                for c_ea in ordered_callees:
+                    c_name = get_name_fn(c_ea) or f"sub_{c_ea:X}"
                     if skip_crt and is_crt_boilerplate(c_name):
                         continue
                     if (cur_ea, c_ea, "calls") not in seen_edges:
                         seen_edges.add((cur_ea, c_ea, "calls"))
                         edges.append({"from": f"0x{cur_ea:X}", "to": f"0x{c_ea:X}", "type": "calls"})
                     if c_ea not in visited:
-                        target_list.append((c_ea, hop + 1))
+                        target_list.append((c_ea, hop + 1, _next_relation(relation, "callee")))
 
-                # Avoid letting high-fan-in utility hubs (e.g. allocators/loggers) flood the graph
-                if hop == 0 or len(facts["callers"]) <= max_hub_callers:
-                    for p_ea in facts["callers"]:
-                        p_name = ida_name.get_ea_name(p_ea) or f"sub_{p_ea:X}"
+                if hop == 0 or caller_count <= max_hub_callers:
+                    ordered_callers = sorted(
+                        facts.get("callers", []),
+                        key=lambda ea: (1 if is_runtime_plumbing(get_name_fn(ea) or "") else 0, ea),
+                    )
+                    for p_ea in ordered_callers:
+                        p_name = get_name_fn(p_ea) or f"sub_{p_ea:X}"
                         if skip_crt and is_crt_boilerplate(p_name):
                             continue
                         if (p_ea, cur_ea, "calls") not in seen_edges:
                             seen_edges.add((p_ea, cur_ea, "calls"))
                             edges.append({"from": f"0x{p_ea:X}", "to": f"0x{cur_ea:X}", "type": "calls"})
                         if p_ea not in visited:
-                            target_list.append((p_ea, hop + 1))
+                            target_list.append((p_ea, hop + 1, _next_relation(relation, "caller")))
 
     def _build_nodes_map() -> Dict[str, Dict[str, Any]]:
         return {
@@ -1082,6 +1526,10 @@ def extract_khop_from_ida(
                 "id": f["id"],
                 "name": f["name"],
                 "hop": f["hop"],
+                "relation": f.get("relation", "root" if f["hop"] == 0 else "callee"),
+                "is_hub": bool(f.get("is_hub", False)),
+                "caller_count": int(f.get("caller_count", 0)),
+                "icf_aliases": int(f.get("icf_aliases", 0)),
                 "strings": f["strings"],
                 "imports": f["imports"],
                 "import_xrefs": f.get("import_xrefs", {}),
@@ -1105,18 +1553,47 @@ def extract_khop_from_ida(
             effective_hops = adaptive_max_hops
             _run_bfs(adaptive_max_hops)
 
-    # Keep only edges where both endpoints were visited
     valid_ids = {f"0x{ea:X}" for ea in visited}
     clean_edges = [e for e in edges if e["from"] in valid_ids and e["to"] in valid_ids]
 
-    bin_name = ida_nalt.get_root_filename() or "binary"
     return build_context_bundle(
-        f"0x{start_ea:X}",
+        f"0x{root_ea:X}",
         _build_nodes_map(),
         clean_edges,
         max_hops,
-        bin_name,
+        binary_name,
         effective_hops=effective_hops,
+    )
+
+
+def extract_khop_from_ida(
+    root_ea: int,
+    max_hops: int = 2,
+    max_nodes: int = 35,
+    max_hub_callers: int = 60,
+    skip_crt: bool = True,
+    adaptive_max_hops: int = 3,
+) -> Dict[str, Any]:
+    """
+    BFS up to max_hops around root_ea inside IDA Pro.
+    If no domain landmarks are found within max_hops and the node budget has room,
+    adaptively expands up to adaptive_max_hops to reach the nearest landmark.
+    """
+    func = ida_funcs.get_func(root_ea)
+    if not func:
+        raise ValueError(f"No function found at cursor 0x{root_ea:X}")
+
+    bin_name = ida_nalt.get_root_filename() or "binary"
+    return _extract_khop_graph(
+        root_ea=func.start_ea,
+        get_facts_fn=lambda ea, inc_pseudo: _ida_extract_function_facts(ea, include_pseudocode=inc_pseudo),
+        get_name_fn=_ida_display_name,
+        binary_name=bin_name,
+        max_hops=max_hops,
+        max_nodes=max_nodes,
+        max_hub_callers=max_hub_callers,
+        skip_crt=skip_crt,
+        adaptive_max_hops=adaptive_max_hops,
     )
 
 
@@ -1424,6 +1901,73 @@ def _is_framework_group(group: str) -> bool:
     return any(low.startswith(p) for p in FRAMEWORK_GROUP_PREFIXES)
 
 
+def _resolve_scan_strings(scan_strings: bool | None) -> bool:
+    """Default scan_strings=False when a symbol/string overlay is loaded to avoid cold IDA string stalls."""
+    if scan_strings is not None:
+        return bool(scan_strings)
+    return not bool(_OVERLAY_STATE["symbols"] or _OVERLAY_STATE["strings"])
+
+
+def _match_keywords(text: str, kw_list: List[str]) -> Tuple[str | None, bool]:
+    """Return (matched_keyword, is_exact_token_match)."""
+    if not text:
+        return None, False
+    low = text.lower()
+    tokens = tokenize_landmark(text)
+    for kw in kw_list:
+        if kw in tokens:
+            return kw, True
+    for kw in kw_list:
+        if len(kw) > 4 or not kw.isalnum():
+            if kw in low:
+                return kw, False
+    return None, False
+
+
+def _select_overlay_keyword_matches(
+    symbols: Dict[int, Dict[str, Any]],
+    kw_list: List[str],
+    max_anchors: int = 25,
+    group_filter: str | None = None,
+    prefer_app_code: bool = True,
+) -> List[Tuple[int, Dict[str, Any], str]]:
+    """
+    Scan all overlay method entries and rank by match specificity + app-code priority
+    so high-signal late matches aren't evicted by early noisy matches in file order.
+    """
+    gf_low = group_filter.lower() if group_filter else None
+    scored: List[Tuple[float, int, int, Dict[str, Any], str]] = []
+
+    for ea, rec in symbols.items():
+        if rec.get("kind") != "method":
+            continue
+        grp = rec.get("group", "")
+        if gf_low and gf_low not in grp.lower():
+            continue
+        nm = rec.get("name", "")
+        kw_nm, exact_nm = _match_keywords(nm, kw_list)
+        kw_grp, exact_grp = (None, False) if kw_nm else _match_keywords(grp, kw_list)
+        hit_kw = kw_nm or kw_grp
+        if not hit_kw:
+            continue
+
+        score = 0.0
+        if kw_nm:
+            score += 4.0 if exact_nm else 2.2
+        else:
+            score += 1.2 if exact_grp else 0.7
+        if prefer_app_code and not _is_framework_group(grp):
+            score += 10.0
+        if "<" in nm or "d__" in nm:
+            score -= 1.5
+        if int(rec.get("aliases", 0)) >= 3:
+            score -= 1.0
+        scored.append((score, -len(nm), ea, rec, hit_kw))
+
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [(ea, rec, kw) for _sc, _nlen, ea, rec, kw in scored[:max_anchors]]
+
+
 def hunt_keyword_neighborhood_from_ida(
     keywords: List[str] | str,
     max_anchors: int = 25,
@@ -1431,7 +1975,7 @@ def hunt_keyword_neighborhood_from_ida(
     hop_decay: float = 0.5,
     caller_cap: int = 64,
     top_functions: int = 15,
-    scan_strings: bool = True,
+    scan_strings: bool | None = None,
     max_string_scan: int = 60000,
     group_filter: str | None = None,
     prefer_app_code: bool = True,
@@ -1448,47 +1992,24 @@ def hunt_keyword_neighborhood_from_ida(
     if not kw_list:
         raise ValueError("Provide at least one keyword to hunt.")
 
+    effective_scan_strings = _resolve_scan_strings(scan_strings)
     anchors: List[Dict[str, Any]] = []
     seen_anchor_ea: Set[int] = set()
 
     def _matches(text: str) -> str | None:
-        low = text.lower()
-        tokens = tokenize_landmark(text)
-        for kw in kw_list:
-            # Short keywords (<=4 chars like 'gem', 'hp', 'key') require whole-token
-            # match so 'WaterCovera[geM]odule' never false-matches 'gem'.
-            if len(kw) <= 4 and kw.isalnum():
-                if kw in tokens:
-                    return kw
-            elif kw in low:
-                return kw
-        return None
+        kw, _exact = _match_keywords(text, kw_list)
+        return kw
 
-    # 0. If a symbol/metadata overlay is loaded, search overlay methods & C# string literals first!
+    # 0. If a symbol/metadata overlay is loaded, search & rank all overlay methods & C# string literals first!
     if _OVERLAY_STATE["symbols"] or _OVERLAY_STATE["strings"]:
-        app_matches: List[Tuple[int, Dict[str, str], str]] = []
-        fw_matches: List[Tuple[int, Dict[str, str], str]] = []
-        gf_low = group_filter.lower() if group_filter else None
-
-        for ea, rec in _OVERLAY_STATE["symbols"].items():
-            if rec.get("kind") != "method":
-                continue
-            grp = rec.get("group", "")
-            if gf_low and gf_low not in grp.lower():
-                continue
-            nm = rec["name"]
-            hit_kw = _matches(nm) or _matches(grp)
-            if not hit_kw:
-                continue
-            if prefer_app_code and _is_framework_group(grp):
-                if len(fw_matches) < max_anchors:
-                    fw_matches.append((ea, rec, hit_kw))
-            else:
-                app_matches.append((ea, rec, hit_kw))
-                if len(app_matches) >= max_anchors * 2:
-                    break
-
-        for ea, rec, hit_kw in (app_matches + fw_matches):
+        ranked_overlay = _select_overlay_keyword_matches(
+            _OVERLAY_STATE["symbols"],
+            kw_list=kw_list,
+            max_anchors=max_anchors * 2,
+            group_filter=group_filter,
+            prefer_app_code=prefer_app_code,
+        )
+        for ea, rec, hit_kw in ranked_overlay:
             if len(anchors) >= max_anchors:
                 break
             if ea in seen_anchor_ea or not ida_funcs.get_func(ea):
@@ -1563,8 +2084,8 @@ def hunt_keyword_neighborhood_from_ida(
             "weight": round(idf_damping(xref_cnt), 4),
         })
 
-    # 2. Bounded scan of IDA's already-indexed string list (no full-binary rescan)
-    if scan_strings and len(anchors) < max_anchors:
+    # 2. Bounded scan of IDA's already-indexed string list (skipped by default when overlay is active)
+    if effective_scan_strings and len(anchors) < max_anchors:
         for idx, s in enumerate(idautils.Strings()):
             if idx >= max_string_scan or len(anchors) >= max_anchors:
                 break
@@ -1739,6 +2260,10 @@ def run_in_ida(max_hops: int = 2) -> None:
         ida_kernwin.msg("Shared Struct Offsets in Neighborhood:\n")
         for item in bundle["summary"]["shared_offsets"][:6]:
             ida_kernwin.msg(f"  - +{item['offset']:6s} -> {', '.join(item['touched_by'][:3])}\n")
+    if bundle["summary"].get("shared_globals"):
+        ida_kernwin.msg("Shared Globals in Neighborhood:\n")
+        for item in bundle["summary"]["shared_globals"][:6]:
+            ida_kernwin.msg(f"  - {item['global']} -> {', '.join(item['touched_by'][:3])}\n")
     local_sug = bundle["summary"].get("local_suggestion", {})
     if local_sug:
         ida_kernwin.msg(f"Local Suggestion ($0): name={local_sug.get('suggested_name')} | solved_locally={local_sug.get('solved_locally')}\n")
@@ -1905,6 +2430,79 @@ def apply_local_map_annotations_in_ida(
     return apply_annotations_to_ida(candidates, dry_run=dry_run)
 
 
+def run_hunt_dialog_in_ida() -> str | None:
+    """Interactive IDA dialog (Ctrl+Shift+8) for goal-directed keyword hunting."""
+    raw = ida_kernwin.ask_str("", 0, "Six Degrees Keyword Hunt (comma or space separated):")
+    if not raw or not raw.strip():
+        return None
+    try:
+        res = hunt_keyword_neighborhood_from_ida(raw.strip())
+    except Exception as exc:
+        ida_kernwin.msg(f"[SixDegrees Hunt] Error: {exc}\n")
+        return None
+
+    out_dir = os.path.dirname(ida_nalt.get_input_file_path() or os.getcwd())
+    safe_kw = re.sub(r"[^A-Za-z0-9_.-]+", "_", "_".join(res["keywords"])[:40])
+    out_path = os.path.join(out_dir, f"six_degrees_hunt_{safe_kw}.json")
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(res, fh, indent=2)
+
+    ida_kernwin.msg("\n============ SIX DEGREES KEYWORD HUNT ============\n")
+    ida_kernwin.msg(
+        f"Keywords: {', '.join(res['keywords'])} | Anchors: {res['anchors_found']} "
+        f"| Reached: {res['total_functions_reached']}\n"
+    )
+    for fn in res["top_functions"][:10]:
+        ev = ", ".join(fn["evidence"][:2])
+        ida_kernwin.msg(f"  {fn['name']:36s} ({fn['id']}) score={fn['score']:.2f}  [{ev}]\n")
+    if res.get("shared_globals"):
+        ida_kernwin.msg("Shared Globals:\n")
+        for g in res["shared_globals"][:5]:
+            ida_kernwin.msg(f"  - {g['global']} -> {', '.join(g['touched_by'][:3])}\n")
+    ida_kernwin.msg(f"Exported hunt JSON -> {out_path}\n")
+    ida_kernwin.msg("==================================================\n")
+    return out_path
+
+
+def run_load_overlay_dialog_in_ida() -> Dict[str, Any] | None:
+    """Interactive file picker to load an external symbol/metadata overlay into memory."""
+    path = ida_kernwin.ask_file(
+        False,
+        "*.cs;*.json",
+        "Select Symbol Overlay (il2cpp.cs, dump.cs, il2cpp.json, script.json, generic JSON)",
+    )
+    if not path:
+        return None
+    try:
+        img_base = ida_nalt.get_imagebase() or 0
+        info = load_symbol_overlay(path, image_base=img_base)
+        ida_kernwin.msg(
+            f"[SixDegrees] Loaded overlay ({info['format']}): "
+            f"{info['symbols_loaded']} symbols, {info['strings_loaded']} strings from {path}\n"
+        )
+        return info
+    except Exception as exc:
+        ida_kernwin.msg(f"[SixDegrees] Failed to load overlay: {exc}\n")
+        return None
+
+
+def run_load_domain_pack_dialog_in_ida() -> Dict[str, Any] | None:
+    """Interactive file picker to load a custom JSON domain keyword pack."""
+    path = ida_kernwin.ask_file(False, "*.json", "Select Custom Six Degrees Domain Pack JSON")
+    if not path:
+        return None
+    try:
+        info = load_domain_pack(path)
+        ida_kernwin.msg(
+            f"[SixDegrees] Loaded domain pack: {', '.join(info['domains_loaded'])} "
+            f"(total domains={info['total_domains']})\n"
+        )
+        return info
+    except Exception as exc:
+        ida_kernwin.msg(f"[SixDegrees] Failed to load domain pack: {exc}\n")
+        return None
+
+
 if IN_IDA:
     class _SixDegreesMapAction(ida_kernwin.action_handler_t):
         def activate(self, ctx):
@@ -1914,39 +2512,93 @@ if IN_IDA:
         def update(self, ctx):
             return ida_kernwin.AST_ENABLE_ALWAYS
 
+    class _SixDegreesHuntAction(ida_kernwin.action_handler_t):
+        def activate(self, ctx):
+            run_hunt_dialog_in_ida()
+            return 1
+
+        def update(self, ctx):
+            return ida_kernwin.AST_ENABLE_ALWAYS
+
+    class _SixDegreesOverlayAction(ida_kernwin.action_handler_t):
+        def activate(self, ctx):
+            run_load_overlay_dialog_in_ida()
+            return 1
+
+        def update(self, ctx):
+            return ida_kernwin.AST_ENABLE_ALWAYS
+
+    class _SixDegreesDomainPackAction(ida_kernwin.action_handler_t):
+        def activate(self, ctx):
+            run_load_domain_pack_dialog_in_ida()
+            return 1
+
+        def update(self, ctx):
+            return ida_kernwin.AST_ENABLE_ALWAYS
+
     class SixDegreesPlugin(ida_idaapi.plugin_t):
         flags = ida_idaapi.PLUGIN_KEEP
         comment = "k-Hop Landmark & Probabilistic Context Extractor"
-        help = "Extracts a compact k-hop subgraph (Ctrl+Shift+6) or whole-binary subsystem map (Ctrl+Shift+7)."
+        help = (
+            "Extracts a compact k-hop subgraph (Ctrl+Shift+6), whole-binary subsystem map "
+            "(Ctrl+Shift+7), or keyword hunt (Ctrl+Shift+8)."
+        )
         wanted_name = "Six Degrees Context"
         wanted_hotkey = "Ctrl-Shift-6"
         _MAP_ACTION = "six_degrees:whole_binary_map"
+        _HUNT_ACTION = "six_degrees:keyword_hunt"
+        _OVERLAY_ACTION = "six_degrees:load_overlay"
+        _DOMAIN_PACK_ACTION = "six_degrees:load_domain_pack"
 
         def init(self):
-            try:
-                desc = ida_kernwin.action_desc_t(
+            actions = [
+                (
                     self._MAP_ACTION,
                     "Six Degrees: Whole-Binary Subsystem Map",
                     _SixDegreesMapAction(),
                     "Ctrl-Shift-7",
                     "Run Reverse Six Degrees across all imports/exports to map unnamed sub_* functions by domain",
-                )
-                ida_kernwin.register_action(desc)
-                ida_kernwin.attach_action_to_menu(
-                    "Edit/Plugins/", self._MAP_ACTION, ida_kernwin.SETMENU_APP
-                )
-            except Exception:
-                pass
+                ),
+                (
+                    self._HUNT_ACTION,
+                    "Six Degrees: Keyword Hunt...",
+                    _SixDegreesHuntAction(),
+                    "Ctrl-Shift-8",
+                    "Search overlay/symbols/strings for keywords and rank converging functions",
+                ),
+                (
+                    self._OVERLAY_ACTION,
+                    "Six Degrees: Load Symbol Overlay...",
+                    _SixDegreesOverlayAction(),
+                    "",
+                    "Load an external il2cpp.cs / dump.cs / il2cpp.json / script.json overlay into memory",
+                ),
+                (
+                    self._DOMAIN_PACK_ACTION,
+                    "Six Degrees: Load Custom Domain Pack...",
+                    _SixDegreesDomainPackAction(),
+                    "",
+                    "Extend behavioral domain scoring from an external JSON pack",
+                ),
+            ]
+            for act_id, label, handler, hotkey, tooltip in actions:
+                try:
+                    desc = ida_kernwin.action_desc_t(act_id, label, handler, hotkey, tooltip)
+                    ida_kernwin.register_action(desc)
+                    ida_kernwin.attach_action_to_menu("Edit/Plugins/", act_id, ida_kernwin.SETMENU_APP)
+                except Exception:
+                    pass
             return ida_idaapi.PLUGIN_OK
 
         def run(self, arg):
             run_in_ida(max_hops=2)
 
         def term(self):
-            try:
-                ida_kernwin.unregister_action(self._MAP_ACTION)
-            except Exception:
-                pass
+            for act_id in (self._MAP_ACTION, self._HUNT_ACTION, self._OVERLAY_ACTION, self._DOMAIN_PACK_ACTION):
+                try:
+                    ida_kernwin.unregister_action(act_id)
+                except Exception:
+                    pass
 
     def PLUGIN_ENTRY():
         return SixDegreesPlugin()
@@ -1962,9 +2614,14 @@ def build_demo_bundle() -> Dict[str, Any]:
             "id": "0x140001420",
             "name": "sub_140001420",
             "hop": 0,
+            "relation": "root",
+            "is_hub": False,
+            "caller_count": 1,
+            "icf_aliases": 0,
             "strings": [],
             "imports": [],
             "offsets": ["0x10", "0x14", "0x18"],
+            "globals": ["g_player_state (0x140008020)"],
             "pseudocode": (
                 "void sub_140001420(void *param_1, float dmg) {\n"
                 "  float hp = *(float *)(param_1 + 0x10) - dmg;\n"
@@ -1980,36 +2637,56 @@ def build_demo_bundle() -> Dict[str, Any]:
             "id": "0x140001610",
             "name": "sub_140001610",
             "hop": 1,
+            "relation": "callee",
+            "is_hub": False,
+            "caller_count": 1,
+            "icf_aliases": 0,
             "strings": ["[EVENT] Player health reached 0 -> Respawn triggered"],
             "imports": ["printf"],
             "offsets": ["0x10", "0x14", "0x18"],
+            "globals": ["g_player_state (0x140008020)"],
             "pseudocode": None,
         },
         "0x140001200": {
             "id": "0x140001200",
             "name": "sub_140001200",
             "hop": 1,
+            "relation": "caller",
+            "is_hub": False,
+            "caller_count": 1,
+            "icf_aliases": 0,
             "strings": ["[SIM] Tick #%d pos=(%.1f, %.1f) hp=%.1f"],
             "imports": ["printf"],
             "offsets": ["0x00", "0x04", "0x10"],
+            "globals": ["g_player_state (0x140008020)"],
             "pseudocode": None,
         },
         "0x140001500": {
             "id": "0x140001500",
             "name": "sub_140001500",
             "hop": 2,
+            "relation": "lateral",
+            "is_hub": False,
+            "caller_count": 1,
+            "icf_aliases": 0,
             "strings": [],
             "imports": ["sin", "cos", "sqrt"],
             "offsets": ["0x00", "0x04", "0x08"],
+            "globals": [],
             "pseudocode": None,
         },
         "0x140001780": {
             "id": "0x140001780",
             "name": "sub_140001780",
             "hop": 2,
+            "relation": "callee",
+            "is_hub": False,
+            "caller_count": 1,
+            "icf_aliases": 0,
             "strings": ["save_state.dat", "wb"],
             "imports": ["fopen", "fwrite", "fclose"],
             "offsets": ["0x10", "0x14", "0x1C"],
+            "globals": [],
             "pseudocode": None,
         },
     }
