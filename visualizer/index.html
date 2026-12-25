@@ -176,6 +176,20 @@
     .chip-violet { border-color: rgba(167,139,250,0.45); color: var(--violet); }
     .chip-cyan { border-color: rgba(56,189,248,0.45); color: var(--cyan); }
     .chip-red { border-color: rgba(248,113,113,0.5); color: var(--red); }
+    .chip-orange { border-color: rgba(251,146,60,0.55); color: #fb923c; background: rgba(251,146,60,0.12); }
+    .chip-rt { border-color: rgba(52,211,153,0.65); color: #6ee7b7; background: rgba(16,185,129,0.16); }
+
+    details.stage5-fieldset {
+      border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px;
+      background: var(--panel-3); display: flex; flex-direction: column; gap: 7px;
+    }
+    details.stage5-fieldset > summary {
+      cursor: pointer; font-size: 0.72rem; font-weight: 600; color: var(--cyan);
+      user-select: none; list-style: none;
+    }
+    details.stage5-fieldset > summary::before { content: "▸ "; }
+    details.stage5-fieldset[open] > summary::before { content: "▾ "; }
+    .stage5-body { display: flex; flex-direction: column; gap: 7px; margin-top: 7px; }
 
     .suggestion-box {
       background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
@@ -236,6 +250,7 @@
         <label class="btn btn-primary" for="fileInput">Load Exported JSON</label>
         <input type="file" id="fileInput" accept=".json" style="display:none" />
         <button class="btn" id="btnLoadDemo">Load Demo</button>
+        <button class="btn" id="btnLoadHybridDemo">Load Hybrid Demo</button>
       </div>
     </header>
 
@@ -354,6 +369,27 @@
                 <button class="btn btn-sm" id="btnRunDisasmMap" style="width:100%;justify-content:center;">Map Binary</button>
               </div>
             </div>
+            <details class="stage5-fieldset" id="stage5Fieldset">
+              <summary>Hybrid Bridges &amp; Runtime Overlays</summary>
+              <div class="stage5-body">
+                <div>
+                  <label class="field-lbl" for="disasmRuntimeTraceInput">Runtime Trace JSON (six-degrees-runtime/v1)</label>
+                  <input class="input" id="disasmRuntimeTraceInput" placeholder="runtime_trace.json" />
+                </div>
+                <div>
+                  <label class="field-lbl" for="disasmDataBridgeInput">Data-Bridge Max Xrefs (0 = off, e.g. 12)</label>
+                  <input class="input" id="disasmDataBridgeInput" type="number" min="0" max="100" value="0" />
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="disasmFollowCallbacksCheck" />
+                  <span>Follow callback / delegate refs (<code>callback_ref</code>)</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="disasmFollowVtableCheck" />
+                  <span>Follow ABI vtable targets (<code>vtable</code>)</span>
+                </label>
+              </div>
+            </details>
             <label class="checkbox-row">
               <input type="checkbox" id="disasmSaveCheck" />
               <span>Save result JSON in workspace</span>
@@ -378,10 +414,15 @@
               <canvas id="graphCanvas"></canvas>
               <div class="legend">
                 <span class="leg-item"><span class="leg-line" style="background:rgba(143,161,191,0.7);"></span>calls</span>
+                <span class="leg-item"><span class="leg-line" style="background:#34d399;height:2.5px;box-shadow:0 0 6px rgba(52,211,153,0.85);"></span>runtime_call</span>
+                <span class="leg-item"><span class="leg-line" style="border-top:2px dotted #fbbf24;"></span>data_bridge</span>
+                <span class="leg-item"><span class="leg-line" style="border-top:2px dashed #a78bfa;"></span>vtable</span>
+                <span class="leg-item"><span class="leg-line" style="background:repeating-linear-gradient(90deg,#38bdf8 0 7px,transparent 7px 10px,#38bdf8 10px 12px,transparent 12px 15px);"></span>callback_ref</span>
                 <span class="leg-item"><span class="leg-line" style="border-top:2px dashed #38bdf8;"></span>tail_call</span>
-                <span class="leg-item"><span class="leg-line" style="border-top:2px dotted #a78bfa;"></span>slot_call</span>
+                <span class="leg-item"><span class="leg-line" style="border-top:2px dotted #c084fc;"></span>slot_call</span>
                 <span class="leg-item"><span class="chip chip-amber" style="padding:1px 6px;">HUB</span></span>
                 <span class="leg-item"><span class="chip chip-red" style="padding:1px 6px;">CLIFF</span></span>
+                <span class="leg-item"><span class="chip chip-orange" style="padding:1px 6px;">HEAT</span></span>
               </div>
               <div id="nodeInspector"></div>
             </div>
@@ -494,6 +535,96 @@
       ]
     };
 
+    const HYBRID_DEMO_BUNDLE = {
+      schema: "six-degrees-ida/v1",
+      binary: "hybrid_target.exe",
+      root: "0x140001420",
+      max_hops: 2,
+      resolved_from_thunk: { id: "0x140001050", name: "j_sub_140001420" },
+      summary: {
+        node_count: 7,
+        edge_count: 6,
+        confidence: "high",
+        total_raw_score: 7.42,
+        abi_profile: "msvc_cpp",
+        top_roles: [
+          { domain: "Networking / Protocol", probability: 0.442, evidence: ["rt_api:WSASend (hop 1)", 'rt_str:"packet_auth_v2" (hop 1)'] },
+          { domain: "Security / Anti-Cheat / Crypto", probability: 0.318, evidence: ["rt_api:CryptEncrypt (hop 1)", "action_heat=0.90 (hop 0)"] },
+          { domain: "Gameplay / Entity State", probability: 0.240, evidence: ['str:"[EVENT] Combat action" (hop 1)'] }
+        ],
+        shared_offsets: [
+          { offset: "0x10", header_like: true, touched_by: ["sub_140001420 (hop 0)", "sub_140001610 (hop 1)"] },
+          { offset: "0x28", header_like: false, touched_by: ["sub_140001420 (hop 0)", "sub_140001900 (hop 1)"] }
+        ],
+        vtable_slots: [
+          { slot: 3, offset: "0x18", role: "SendPacket", confidence: "verified_abi", touched_by: ["sub_140001420 (hop 0)"] }
+        ],
+        shared_globals: [
+          { global: "g_packet_queue (0x140009040)", touched_by: ["sub_140001420 (hop 0)", "sub_140001880 (hop 1)"] }
+        ],
+        local_suggestion: {
+          suggested_name: null,
+          comment: "[SixDegrees] Networking / Protocol (44.2%, HIGH) | hybrid runtime + vtable + data_bridge",
+          solved_locally: false,
+          needs_ai: true,
+          ai_reasons: ["ambiguous_domain_split", "indirect_cliff_bridged"]
+        }
+      },
+      nodes: [
+        {
+          id: "0x140001420", name: "sub_140001420", hop: 0, relation: "root", is_hub: false, caller_count: 2, icf_aliases: 0,
+          indirect_cliffs: 2, action_heat: 0.9, runtime_edge_count: 3,
+          runtime_apis: ["QueryPerformanceCounter"], runtime_strings: ["action_dispatch_begin"],
+          strings: [], imports: [], offsets: ["0x10", "0x28"], vtable_slots: ["0x18"], globals: ["g_packet_queue (0x140009040)"],
+          pseudocode: "void sub_140001420(NetSession *ctx, Packet *pkt) {\n  // Dispatched via indirect call rax & vtable slot +0x18\n  ctx->vptr->SendPacket(ctx, pkt);\n  g_packet_queue.pending += 1;\n}"
+        },
+        {
+          id: "0x140001900", name: "sub_140001900", hop: 1, relation: "callee", is_hub: false, caller_count: 1, icf_aliases: 0,
+          indirect_cliffs: 1, action_heat: 0.65, runtime_edge_count: 2,
+          runtime_apis: ["WSASend", "CryptEncrypt"], runtime_strings: ["packet_auth_v2", "session_key_ready"],
+          strings: [], imports: [], offsets: ["0x28"], vtable_slots: [], globals: []
+        },
+        {
+          id: "0x140001880", name: "sub_140001880", hop: 1, relation: "lateral", is_hub: false, caller_count: 1, icf_aliases: 0,
+          indirect_cliffs: 0, action_heat: 0.0, runtime_edge_count: 0,
+          runtime_apis: [], runtime_strings: [],
+          strings: ["[EVENT] Combat action queued"], imports: ["EnterCriticalSection"], offsets: ["0x10"], vtable_slots: [], globals: ["g_packet_queue (0x140009040)"]
+        },
+        {
+          id: "0x140001A40", name: "NetTransport::SendRaw", hop: 1, relation: "callee", is_hub: false, caller_count: 3, icf_aliases: 0,
+          indirect_cliffs: 0, action_heat: 0.45, runtime_edge_count: 0,
+          runtime_apis: [], runtime_strings: [],
+          strings: [], imports: ["send"], offsets: [], vtable_slots: ["0x18"], globals: []
+        },
+        {
+          id: "0x140001B10", name: "OnAckCallback", hop: 1, relation: "callee", is_hub: false, caller_count: 1, icf_aliases: 0,
+          indirect_cliffs: 0, action_heat: 0.35, runtime_edge_count: 0,
+          runtime_apis: [], runtime_strings: [],
+          strings: ["ack_ok"], imports: [], offsets: [], vtable_slots: [], globals: []
+        },
+        {
+          id: "0x140001200", name: "sub_140001200", hop: 1, relation: "caller", is_hub: false, caller_count: 1, icf_aliases: 0,
+          indirect_cliffs: 0, action_heat: 0.0, runtime_edge_count: 0,
+          runtime_apis: [], runtime_strings: [],
+          strings: ["[SIM] Tick"], imports: [], offsets: ["0x10"], vtable_slots: [], globals: []
+        },
+        {
+          id: "0x140002000", name: "rt_alloc_hub", hop: 2, relation: "callee", is_hub: true, caller_count: 95, icf_aliases: 0,
+          indirect_cliffs: 0, action_heat: 0.0, runtime_edge_count: 0,
+          runtime_apis: [], runtime_strings: [],
+          strings: [], imports: ["HeapAlloc"], offsets: [], vtable_slots: [], globals: []
+        }
+      ],
+      edges: [
+        { from: "0x140001200", to: "0x140001420", type: "calls" },
+        { from: "0x140001420", to: "0x140001900", type: "runtime_call" },
+        { from: "0x140001420", to: "0x140001880", type: "data_bridge" },
+        { from: "0x140001420", to: "0x140001A40", type: "vtable" },
+        { from: "0x140001420", to: "0x140001B10", type: "callback_ref" },
+        { from: "0x140001900", to: "0x140002000", type: "tail_call" }
+      ]
+    };
+
     const state = {
       liveMode: false,
       status: null,
@@ -549,8 +680,20 @@
         const sum = data.summary || {};
         const ls = sum.local_suggestion || {};
         needsAi = ls.needs_ai !== undefined ? Boolean(ls.needs_ai) : true;
-        lines.push(`Binary: ${data.binary || "binary"} | Target: ${rootNode.name || data.root} (${data.root || ""})`);
-        lines.push(`Local Confidence: ${String(sum.confidence || "unknown").toUpperCase()} | Escalation: ${(ls.ai_reasons || []).join(", ") || "manual"}`);
+        const thunk = data.resolved_from_thunk;
+        const thunkNote = (thunk && thunk.name) ? ` [via thunk ${thunk.name} (${thunk.id || ""})]` : "";
+        lines.push(`Binary: ${data.binary || "binary"} | Target: ${rootNode.name || data.root} (${data.root || ""})${thunkNote}`);
+        let confLine = `Local Confidence: ${String(sum.confidence || "unknown").toUpperCase()} | Escalation: ${(ls.ai_reasons || []).join(", ") || "manual"}`;
+        if (Number(rootNode.indirect_cliffs || 0) > 0) confLine += ` | CLIFF:${rootNode.indirect_cliffs}`;
+        if (Number(rootNode.action_heat || 0) > 0) confLine += ` | HEAT:${Number(rootNode.action_heat).toFixed(2).replace(/\.?0+$/, "")}`;
+        if (Number(rootNode.runtime_edge_count || 0) > 0) confLine += ` | RT:${rootNode.runtime_edge_count}`;
+        lines.push(confLine);
+        if ((rootNode.runtime_apis || []).length || (rootNode.runtime_strings || []).length) {
+          const rparts = [];
+          if ((rootNode.runtime_apis || []).length) rparts.push("rt_apis=" + rootNode.runtime_apis.slice(0, 5).join(","));
+          if ((rootNode.runtime_strings || []).length) rparts.push("rt_strs=" + rootNode.runtime_strings.slice(0, 3).map((s) => `rt:"${String(s).slice(0, 40)}"`).join(" | "));
+          lines.push("Root Runtime Residue: " + rparts.join("; "));
+        }
         lines.push("", "Neighborhood Roles:");
         const roles = (sum.top_roles || []).slice(0, 3);
         if (roles.length) {
@@ -576,10 +719,18 @@
         if (hop1.length) {
           lines.push("", "Informative Hop-1 Neighbors:");
           for (const n of hop1) {
+            const tags = [];
+            if (n.relation) tags.push(n.relation);
+            if (n.is_hub) tags.push(n.caller_count ? `HUB:${n.caller_count}+` : "HUB");
+            if (Number(n.runtime_edge_count || 0) > 0 || (n.runtime_apis || []).length || (n.runtime_strings || []).length) tags.push("RT");
+            if (Number(n.action_heat || 0) > 0) tags.push(`HEAT:${Number(n.action_heat).toFixed(2).replace(/\.?0+$/, "")}`);
+            if (Number(n.indirect_cliffs || 0) > 0) tags.push(`CLIFF:${n.indirect_cliffs}`);
             const parts = [];
             if ((n.imports || []).length) parts.push("apis=" + n.imports.slice(0, 5).join(","));
+            if ((n.runtime_apis || []).length) parts.push("rt_apis=" + n.runtime_apis.slice(0, 5).join(","));
             if ((n.strings || []).length) parts.push("strs=" + n.strings.slice(0, 2).map((s) => `"${String(s).slice(0, 40)}"`).join(" | "));
-            lines.push(`- ${n.name} (${n.id}) [${n.relation || ""}]${parts.length ? ": " + parts.join("; ") : ""}`);
+            if ((n.runtime_strings || []).length) parts.push("rt_strs=" + n.runtime_strings.slice(0, 2).map((s) => `rt:"${String(s).slice(0, 40)}"`).join(" | "));
+            lines.push(`- ${n.name} (${n.id}) [${tags.join(" | ")}]${parts.length ? ": " + parts.join("; ") : ""}`);
           }
         }
         const pseudo = String(rootNode.pseudocode || "// Pseudocode unavailable").trim().slice(0, 1200);
@@ -757,20 +908,40 @@
         const x2 = b.x - ux * (b.r + 3), y2 = b.y - uy * (b.r + 3);
 
         const etype = String(e.type || "calls");
-        if (etype === "tail_call") {
-          ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
-          ctx.fillStyle = "rgba(56, 189, 248, 0.9)";
-          ctx.setLineDash([6, 4]);
-        } else if (etype === "slot_call") {
-          ctx.strokeStyle = "rgba(167, 139, 250, 0.9)";
-          ctx.fillStyle = "rgba(167, 139, 250, 0.95)";
+        ctx.save();
+        ctx.lineWidth = 2;
+        if (etype === "runtime_call") {
+          ctx.strokeStyle = "#34d399";
+          ctx.fillStyle = "#34d399";
+          ctx.lineWidth = 2.5;
+          ctx.shadowBlur = 8;
+          ctx.shadowColor = "rgba(52,211,153,0.75)";
+          ctx.setLineDash([]);
+        } else if (etype === "data_bridge") {
+          ctx.strokeStyle = "#fbbf24";
+          ctx.fillStyle = "#fbbf24";
           ctx.setLineDash([2, 4]);
+        } else if (etype === "vtable") {
+          ctx.strokeStyle = "#a78bfa";
+          ctx.fillStyle = "#a78bfa";
+          ctx.setLineDash([6, 4]);
+        } else if (etype === "callback_ref") {
+          ctx.strokeStyle = "#38bdf8";
+          ctx.fillStyle = "#38bdf8";
+          ctx.setLineDash([7, 3, 2, 3]);
+        } else if (etype === "tail_call") {
+          ctx.strokeStyle = "#38bdf8";
+          ctx.fillStyle = "#38bdf8";
+          ctx.setLineDash([5, 3]);
+        } else if (etype === "slot_call") {
+          ctx.strokeStyle = "#c084fc";
+          ctx.fillStyle = "#c084fc";
+          ctx.setLineDash([2, 3]);
         } else {
           ctx.strokeStyle = "rgba(143, 161, 191, 0.48)";
           ctx.fillStyle = "rgba(143, 161, 191, 0.78)";
           ctx.setLineDash([]);
         }
-        ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(x1, y1);
         ctx.lineTo(x2, y2);
@@ -785,19 +956,35 @@
         ctx.lineTo(x2 - headLen * Math.cos(ang + 0.42), y2 - headLen * Math.sin(ang + 0.42));
         ctx.closePath();
         ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = "transparent";
+        ctx.restore();
       }
 
       const hopColors = ["#38bdf8", "#34d399", "#a78bfa", "#fbbf24"];
       for (const p of state.layout) {
         const isHub = Boolean(p.node.is_hub);
         const cliffs = Number(p.node.indirect_cliffs || 0);
+        const heat = Number(p.node.action_heat || 0);
         const col = isHub ? "#fbbf24" : hopColors[Math.min(Number(p.node.hop || 0), hopColors.length - 1)];
         const isSel = p.node.id === state.selectedId;
 
+        if (heat > 0) {
+          const alpha = Math.min(1, heat) * 0.55;
+          const haloRadius = p.r + 8;
+          const grad = ctx.createRadialGradient(p.x, p.y, Math.max(2, p.r * 0.55), p.x, p.y, haloRadius);
+          grad.addColorStop(0, `rgba(251, 146, 60, ${alpha.toFixed(3)})`);
+          grad.addColorStop(1, "rgba(251, 146, 60, 0)");
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, haloRadius, 0, Math.PI * 2);
+          ctx.fillStyle = grad;
+          ctx.fill();
+        }
+
         if (cliffs > 0) {
           ctx.beginPath();
-          ctx.arc(p.x, p.y, p.r + 5, 0, Math.PI * 2);
-          ctx.strokeStyle = "rgba(248, 113, 113, 0.85)";
+          ctx.arc(p.x, p.y, p.r + 4.5, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(248, 113, 113, 0.9)";
           ctx.lineWidth = 2;
           ctx.setLineDash([3, 3]);
           ctx.stroke();
@@ -819,6 +1006,22 @@
         ctx.textAlign = "center";
         ctx.fillText(isHub ? "HUB" : `H${p.node.hop ?? 0}`, p.x, p.y + 4);
 
+        if (cliffs > 0) {
+          const bx = p.x + p.r * 0.72;
+          const by = p.y - p.r * 0.72;
+          ctx.beginPath();
+          ctx.arc(bx, by, 7.5, 0, Math.PI * 2);
+          ctx.fillStyle = "#f87171";
+          ctx.fill();
+          ctx.strokeStyle = "#070b12";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = "#070b12";
+          ctx.font = "bold 9px ui-monospace, monospace";
+          ctx.textAlign = "center";
+          ctx.fillText(`!${cliffs}`, bx, by + 3);
+        }
+
         ctx.fillStyle = "#e6edf7";
         ctx.font = "11px Segoe UI, sans-serif";
         const label = String(p.node.name || p.node.id || "");
@@ -831,12 +1034,28 @@
       const box = document.getElementById("nodeInspector");
       const badges = [];
       if (node.relation) badges.push(`<span class="chip chip-cyan">${esc(node.relation)}</span>`);
+      const thunk = state.currentData?.resolved_from_thunk;
+      if (node.id === state.currentData?.root && thunk && thunk.name) {
+        badges.push(`<span class="chip chip-violet">via thunk ${esc(thunk.name)}</span>`);
+      }
       if (node.is_hub) badges.push(`<span class="chip chip-amber">HUB (${esc(node.caller_count || "60+")}+ callers · terminal)</span>`);
       if (Number(node.icf_aliases || 0) > 0) badges.push(`<span class="chip chip-amber">ICF +${esc(node.icf_aliases)} aliases</span>`);
+      const rtCount = Number(node.runtime_edge_count || 0);
+      const rtApisArr = node.runtime_apis || [];
+      const rtStrsArr = node.runtime_strings || [];
+      if (rtCount > 0 || rtApisArr.length > 0 || rtStrsArr.length > 0) {
+        badges.push(`<span class="chip chip-rt">RT${rtCount > 0 ? ":" + esc(rtCount) : ""}</span>`);
+      }
+      if (Number(node.action_heat || 0) > 0) {
+        const heatFmt = Number(node.action_heat).toFixed(2).replace(/\.?0+$/, "");
+        badges.push(`<span class="chip chip-orange">HEAT:${esc(heatFmt)}</span>`);
+      }
       if (Number(node.indirect_cliffs || 0) > 0) badges.push(`<span class="chip chip-red">CLIFF:${esc(node.indirect_cliffs)}</span>`);
 
       const imps = (node.imports || []).map((i) => `<span class="chip chip-green">${esc(i)}</span>`).join("");
+      const rtApis = rtApisArr.map((a) => `<span class="chip chip-green">rt-api:${esc(a)}</span>`).join("");
       const strs = (node.strings || []).map((s) => `<span class="chip chip-amber">"${esc(s)}"</span>`).join("");
+      const rtStrs = rtStrsArr.map((s) => `<span class="chip chip-rt">rt:"${esc(s)}"</span>`).join("");
       const globs = (node.globals || []).map((g) => `<span class="chip chip-cyan">${esc(g)}</span>`).join("");
       const offs = (node.offsets || []).map((o) => `<span class="chip chip-violet">+${esc(o)}</span>`).join("");
       const vslots = (node.vtable_slots || []).map((v) => `<span class="chip chip-violet">vslot:${esc(v)}</span>`).join("");
@@ -847,13 +1066,14 @@
         ? `<button class="btn btn-sm btn-primary" data-action="jump-khop" data-va="${esc(node.id)}">Jump / Re-center k-Hop</button>`
         : "";
 
+      const noImps = (!imps && !rtApis) ? '<span class="chip">No direct imports</span>' : "";
       box.innerHTML = `
         <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div><strong>${esc(node.name)}</strong> <span style="color:var(--muted);font-size:0.78rem">(${esc(node.id)} · Hop ${esc(node.hop)})</span></div>
             ${jumpBtn}
           </div>
-          <div class="chips">${badges.join("")}${imps || '<span class="chip">No direct imports</span>'}${strs}${globs}${offs}${vslots}</div>
+          <div class="chips">${badges.join("")}${imps}${rtApis}${noImps}${strs}${rtStrs}${globs}${offs}${vslots}</div>
         </div>
       `;
       drawGraph();
@@ -861,7 +1081,9 @@
 
     function renderKhopView(bundle) {
       switchMainView("viewKhop");
-      document.getElementById("khopHeaderMeta").textContent = `${bundle.binary || "binary"} · root ${bundle.root || ""}`;
+      const thunk = bundle.resolved_from_thunk;
+      const thunkMeta = (thunk && thunk.name) ? ` · via thunk ${thunk.name}` : "";
+      document.getElementById("khopHeaderMeta").textContent = `${bundle.binary || "binary"} · root ${bundle.root || ""}${thunkMeta}`;
       state.layout = computeLayout(bundle);
 
       const sum = bundle.summary || {};
@@ -1406,6 +1628,10 @@
     }
 
     function readDisasmForm() {
+      const rtPath = document.getElementById("disasmRuntimeTraceInput")?.value.trim() || "";
+      const dbMax = Number(document.getElementById("disasmDataBridgeInput")?.value || 0);
+      const followCb = Boolean(document.getElementById("disasmFollowCallbacksCheck")?.checked);
+      const followVt = Boolean(document.getElementById("disasmFollowVtableCheck")?.checked);
       return {
         backend: document.getElementById("disasmBackendSelect").value || "ida",
         binary: configuredDisasmBinary(),
@@ -1414,6 +1640,10 @@
         abi: document.getElementById("disasmAbiSelect").value || null,
         max_hops: Number(document.getElementById("disasmHopsInput").value || 2),
         save: document.getElementById("disasmSaveCheck").checked,
+        runtime_trace: rtPath || null,
+        data_bridge_max_xrefs: dbMax > 0 ? dbMax : 0,
+        follow_callbacks: followCb,
+        follow_vtable_targets: followVt,
       };
     }
 
@@ -1422,12 +1652,26 @@
       const root = (rootOverride || document.getElementById("disasmRootInput").value).trim();
       if (!cfg.binary || !root) return showToast("Enter binary path and root VA/symbol", true);
       document.getElementById("disasmRootInput").value = root;
+      const payload = {
+        backend: cfg.backend,
+        binary: cfg.binary,
+        overlay: cfg.overlay,
+        domain_pack: cfg.domain_pack,
+        abi: cfg.abi,
+        max_hops: cfg.max_hops,
+        save: cfg.save,
+        root,
+      };
+      if (cfg.runtime_trace) payload.runtime_trace = cfg.runtime_trace;
+      if (cfg.data_bridge_max_xrefs > 0) payload.data_bridge_max_xrefs = cfg.data_bridge_max_xrefs;
+      if (cfg.follow_callbacks) payload.follow_callbacks = true;
+      if (cfg.follow_vtable_targets) payload.follow_vtable_targets = true;
       try {
         showToast(`Extracting k-hop for ${root}...`);
         const res = await apiJson("/api/context", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...cfg, root }),
+          body: JSON.stringify(payload),
         });
         loadBundle(res.data, res.packet, `Live ${cfg.backend.toUpperCase()} k-Hop: ${root}`);
         await refreshStatus();
@@ -1580,6 +1824,12 @@
       state.activeBundlePath = null;
       renderWorkspaceList();
       loadBundle(DEMO_BUNDLE, null, "Demo bundle: mini_sim.exe (0x140001420)");
+    });
+
+    document.getElementById("btnLoadHybridDemo").addEventListener("click", () => {
+      state.activeBundlePath = null;
+      renderWorkspaceList();
+      loadBundle(HYBRID_DEMO_BUNDLE, null, "Hybrid Stage 5 demo: hybrid_target.exe (0x140001420)");
     });
 
     document.getElementById("fileInput").addEventListener("change", (e) => {
